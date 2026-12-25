@@ -187,3 +187,124 @@ async def test_desk_cannot_see_another_tenant_even_if_case_known(lab):
     await open_desk(api)
     assert (await api.get(API + "/cases/" + cid)).status_code == 404
     assert (await edit(api, API + "/cases/" + cid, "STOP", version="stale")).status_code == 404
+
+
+async def test_late_practice_replies_and_handoff(lab):
+    from datetime import UTC, datetime, timedelta
+
+    from app.chat import timers
+
+    api = lab.api
+    desk = await open_desk(api)
+    await timers(lab.db, lab.vault, lab.http, datetime.now(UTC) + timedelta(minutes=16))
+    for awb, value, expected in [
+        ("DL-1172", "switch language to tamil", "collecting"),
+        ("DL-1185", "prepaid", "awaiting"),
+        ("DL-1159", "return", "awaiting"),
+    ]:
+        path = url(desk, awb)
+        before = (await api.get(path)).json()
+        assert "Dellivery" in before["messages"][0]["text"]
+        assert before["timedOut"]
+        assert (await edit(api, path, value)).is_success
+        detail = (await api.get(path)).json()
+        assert detail["state"] == expected
+        assert detail["messages"][-1]["role"] == "agent"
+        if awb == "DL-1172":
+            assert detail["language"] == "ta"
+            assert (await edit(api, path, "english")).is_success
+            assert (await api.get(path)).json()["language"] == "en"
+            assert (await edit(api, path, "operator")).is_success
+            assert "support team" in (await api.get(path)).json()["messages"][-1]["text"]
+    path = url(desk, "DL-1102")
+    initial = (await api.get(path)).json()
+    assert "Support" in initial["messages"][-1]["text"]
+    assert (await edit(api, path, action="claim")).is_success
+    detail = (await api.get(path)).json()
+    assert detail["alias"] in detail["messages"][-1]["text"]
+    assert "Dellivery support" in detail["messages"][-1]["text"]
+
+
+async def test_rating_and_silent_restart(lab):
+    from datetime import UTC, datetime, timedelta
+
+    from app.feedback import process
+
+    api = lab.api
+    path = url(await open_desk(api), "DL-1185")
+    for text in ("prepaid", "yes", "no"):
+        assert (await edit(api, path, text)).is_success
+    detail = (await api.get(path)).json()
+    assert "anything else" in detail["messages"][-3]["text"]
+    assert detail["question"] == "thanks"
+    data = {"stars": 2, "comment": "The button was slow"}
+    assert (await api.post(path + "/feedback", json=data)).status_code == 201
+    assert (await api.post(path + "/feedback", json=data)).status_code == 409
+    assert await process(lab.db, lab.vault) == 0
+    when = datetime.now(UTC) + timedelta(minutes=3)
+    assert await process(lab.db, lab.vault, when) == 1
+    assert await process(lab.db, lab.vault, when) == 0
+    rating = (await api.get(path)).json()["feedback"]
+    assert rating == {"stars": 2, "issue": "slow", "sentiment": "negative", "source": "local"}
+    overview = await api.get(API)
+    assert data["comment"] not in overview.text
+    assert any(r["feedback"] == rating for r in overview.json()["cases"])
+    assert (await edit(api, path, "STOP")).is_success
+    before = (await api.get(path)).json()["messages"]
+    for _ in range(2):
+        assert (await api.post(path + "/restart")).status_code == 202
+    detail = (await api.get(path)).json()
+    assert detail["messages"] == before and detail["blocked"] and detail["restart"]
+    assert sum(a["step"] == "reconsent_requested" for a in detail["events"]) == 1
+
+
+async def test_batch_redaction_and_courier_projection(lab, monkeypatch):
+    from datetime import UTC, datetime, timedelta
+
+    from app import feedback
+
+    for name, value in {
+        "OPS_ACCESS_TOKEN": "k" * 40,
+        "POLL_TMS_KEY": "synthetic-test-secret",
+        "FEEDBACK_BATCH_LLM": "true",
+        "MODEL_ENABLED": "true",
+        "GROQ_API_KEY": "test",
+    }.items():
+        monkeypatch.setenv(name, value)
+    calls = []
+
+    async def fake(items):
+        calls.append(items)
+        return [feedback.local(**item) for item in items]
+
+    monkeypatch.setattr(feedback, "groq_batch", fake)
+    api = lab.api
+    await open_desk(api, "k" * 40)
+    lab.remote.ship["timeline"][0]["note"] = "Private courier note"
+    for i in range(2):
+        awb = lab.remote.row["awb"] = lab.remote.ship["awb"] = f"TEST00{i}"
+        lab.remote.row["ndr_id"] = f"n{i}"
+        opened = await api.post(API + "/open", json={"awb": awb})
+        path = API + "/cases/" + opened.json()["id"]
+        delivery = await api.get(path + "/delivery")
+        assert delivery.json()["events"] == [{"event": "DELIVERY_FAILED", "at": None}]
+        assert "Private" not in delivery.text
+        assert (await edit(api, path, "status")).is_success
+        assert "unsuccessful" in (await api.get(path)).json()["messages"][-1]["text"]
+        assert (await edit(api, path, "human")).is_success
+        data = {"stars": 1, "comment": "Slow for 9990000001"}
+        assert (await api.post(path + "/feedback", json=data)).status_code == 201
+    assert not calls
+    assert await feedback.process(lab.db, lab.vault, datetime.now(UTC) + timedelta(minutes=3)) == 2
+    assert calls == [[{"index": i, "stars": 1, "cues": ["slow"]} for i in range(2)]]
+
+
+async def test_browser_status_pages(lab):
+    api = lab.api
+    assert "server-timing" in (await api.get("/health/live")).headers
+    old = await api.get("/index.html", follow_redirects=False)
+    assert old.status_code == 308 and old.headers["location"] == "/"
+    browser = {"accept": "text/html"}
+    missing = await api.get("/missing", headers=browser)
+    assert missing.status_code == 404 and "Page not found" in missing.text
+    assert (await api.get("/api/missing", headers=browser)).json()["detail"]

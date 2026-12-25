@@ -5,9 +5,9 @@ from datetime import datetime
 from sqlalchemy import or_, select
 
 from . import workflow
-from .agent import SWITCH, YES, Plan, interpret, is_stop
+from .agent import NO, YES, Plan, interpret, is_stop, switch_language
 from .copybook import language, normal, say
-from .db import Case, Message, record
+from .db import Audit, Case, Message, record
 from .extract import classify, mask
 from .outbox import Dispatcher
 from .policy import BUSINESS, allows, locale, paused_for, policy, save, schedule
@@ -59,6 +59,9 @@ async def confirm(db, vault, http, snapshot):
             else ("pending" if result in ("sent", "pending") else "review")
         )
         reply = say(c.language, code, body)
+        if result == "confirmed":
+            reply += " " + say(c.language, "more")
+            c.question = "more"
         save(s, vault, c, "agent", reply)
         record(s, c, "reply_" + code)
         return message(reply)
@@ -74,6 +77,28 @@ async def check_address(tms, plan):
     except (Unavailable, Rejected, Conflict):
         return Plan("review")
     return plan
+
+
+async def delivery_status(tms, awb):
+    """Read the current shipment. A customer instruction cannot authorize this status."""
+    try:
+        obj = await tms.shipment(awb)
+    except (Unavailable, Rejected):
+        return Plan("status_unknown")
+    state = obj.get("status")
+    if state == "REATTEMPT_SCHEDULED":
+        nxt = obj.get("next_attempt") or {}
+        if isinstance(nxt, dict) and nxt.get("slot") in workflow.SLOTS:
+            try:
+                day = datetime.strptime(nxt["date"], "%Y-%m-%d").date()
+            except (ValueError, KeyError, TypeError):
+                return Plan("status_unknown")
+            return Plan("ok_reattempt", {"date": str(day), "slot": nxt["slot"]})
+    return Plan(
+        {"NDR": "status_ndr", "DELIVERED": "status_delivered", "RTO_CONFIRMED": "ok_rto"}.get(
+            state, "status_unknown"
+        )
+    )
 
 
 async def turn(db, vault, http, cid, value, *, stamp=None, client_id=None):
@@ -96,10 +121,35 @@ async def turn(db, vault, http, cid, value, *, stamp=None, client_id=None):
             if v == "start":
                 record(s, c, "reconsent_requested")
             return SILENT
+        # Only the timeout queue can resume on a late inbound message. Explicit
+        # handoffs, unsafe writes and human-owned conversations stay protected.
+        if c.state == "review" and not c.owner and c.event == ship.current_event:
+            last = await s.scalar(
+                select(Audit.step).where(Audit.case == cid).order_by(Audit.id.desc()).limit(1)
+            )
+            if (
+                last == "silence_handoff"
+                and ship.tenant.startswith("demo:")
+                and not await paused_for(s, ship)
+            ):
+                c.state = "collecting"
+                c.proposal = None
+                c.revision += 1
+                c.clarifications = 0
+                record(s, c, "late_customer_returned")
         c.turn_no += 1
         c.deadline = c.reminder = None
         save(s, vault, c, "customer", value, client_id=client_id)
         record(s, c, "inbound")
+        switch = switch_language(v)
+        if (
+            switch
+            and c.event == ship.current_event
+            and c.state not in ("closed", "cancelled", "rejected")
+        ):
+            c.pinned = True
+            c.language = locale(c.brand, switch)
+            record(s, c, "language_" + c.language)
         if (
             c.owner
             or c.state in ("review", "closed", "cancelled", "rejected")
@@ -110,19 +160,53 @@ async def turn(db, vault, http, cid, value, *, stamp=None, client_id=None):
             c.state = "review"
             record(s, c, "paused_for_ops")
             return SILENT
-        switch = SWITCH.get(v)
-        if switch:
-            c.pinned = True
-            c.language = locale(c.brand, switch)
-        elif not c.pinned:
+        if not c.pinned:
             c.language = locale(c.brand, language(v, c.language))
         if c.state == "pending" and not affirm:
             reply = say(c.language, "pending")
             record(s, c, "change_during_pending_review")
             save(s, vault, c, "agent", reply)
             return message(reply)
-        if c.state == "confirmed" and c.committed and vault.open(c.committed)[0] == "rto":
-            return SILENT
+        if c.state == "confirmed" and c.committed:
+
+            def respond(code):
+                c.question = code
+                reply = say(c.language, code)
+                save(s, vault, c, "agent", reply)
+                record(s, c, "reply_" + code)
+                return message(reply)
+
+            if v in NO - {"change", "change it", "badlein"} or v in {
+                "no thanks",
+                "no thank you",
+                "nothing else",
+                "thanks",
+                "thank you",
+                "बस",
+                "வேண்டாம்",
+            }:
+                return respond("thanks")
+            if switch:
+                return respond("more")
+            if affirm:
+                # A new yes answers the follow-up. Never resubmit an accepted proposal.
+                return respond("describe_issue")
+            if v in {
+                "yes i need help",
+                "another issue",
+                "more help",
+                "help",
+                "human",
+                "operator",
+                "support",
+                "madad",
+                "सहायता",
+                "உதவி",
+            }:
+                c.state = "review"
+                return respond("handoff")
+            if vault.open(c.committed)[0] == "rto":
+                return SILENT
         waiting = c.state == "awaiting"
         authorized = (
             affirm and c.state in ("awaiting", "pending", "confirmed") and c.proposal is not None
@@ -143,11 +227,21 @@ async def turn(db, vault, http, cid, value, *, stamp=None, client_id=None):
             c.reminder = None
     if authorized:
         return await confirm(db, vault, http, c)
-    if switch and waiting:
+    if v in {
+        "status",
+        "track my order",
+        "where is my order",
+        "delivery status",
+        "where is my parcel",
+        "स्थिति",
+        "நிலை",
+    }:
+        plan = await delivery_status(TMS(db, vault, http, ship.tenant), ship.awb)
+    elif switch and waiting:
         action, body = vault.open(c.proposal)
         plan = Plan(action, body)
     elif switch:
-        plan = Plan("menu")
+        plan = Plan(c.reason)
     elif v in {"repeat", "repeat that", "what did i choose", "पहले क्या चुना", "மீண்டும்"} and memory.get(
         "last"
     ):
@@ -213,7 +307,7 @@ async def turn(db, vault, http, cid, value, *, stamp=None, client_id=None):
             memory["last"] = [code, plan.fields]
             current.state = "awaiting"
             record(s, current, "read_back_" + code)
-        elif code in ("close_politely", "review"):
+        elif code in ("close_politely", "review", "handoff"):
             current.state = "closed" if code == "close_politely" else "review"
             current.proposal = None
         elif current.state != "confirmed":

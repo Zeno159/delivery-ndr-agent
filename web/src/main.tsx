@@ -68,8 +68,11 @@ const Logo = () => (
 const badge = (r: Row) => (
   <span className={"badge " + (r.owner ? "owned" : r.state)}>{title(r)}</span>
 );
-const tabNames = ["Queue", "Outcomes", "Health"];
-const tabs = [Inbox, ChartNoAxesColumn, Activity];
+import { FeedbackPanel, Outcomes } from "./insights";
+import { Rating, Delivery, Address, phrases } from "./support";
+import { Star, Truck } from "lucide-react";
+const tabNames = ["Queue", "Outcomes", "Feedback", "Health"];
+const tabs = [Inbox, ChartNoAxesColumn, Star, Activity];
 type Act = (path: string, body: object, ask?: string) => Promise<boolean>;
 
 function Login({ cancel }: { cancel?: () => void }) {
@@ -130,6 +133,7 @@ function App() {
     queryKey: ["desk"],
     queryFn: () => api<Desk>(""),
     enabled: session.isSuccess,
+    refetchInterval: chat ? 20000 : 5000,
   });
   const d = desk.data;
   const rows = (d?.cases || [])
@@ -146,6 +150,7 @@ function App() {
     statuses: title,
     reasons: (r) => reasons[r.reason] || r.reason,
     owners: (r) => r.owner || "Unassigned",
+    ratings: (r) => (r.feedback ? r.feedback.stars + " stars" : "Unrated"),
     "write states": (r) => r.write || "No write",
   };
   const visible = chat
@@ -158,11 +163,13 @@ function App() {
             .includes(query.trim().toLowerCase()) &&
           Object.entries(filters).every(([k, v]) => !v || fields[k](r) === v),
       );
-  const selected = visible.find((r) => r.id === id) || visible[0];
+  const selected =
+    visible.find((r) => r.id === id) ||
+    (chat ? visible.find((r) => r.current) : visible[0]);
   const cid = selected?.id;
   useEffect(() => {
-    if (cid && cid !== id) setId(cid);
-  }, [cid, id]);
+    if (cid && cid !== id && !busy) setId(cid);
+  }, [cid, id, busy]);
   const path = "/cases/" + cid;
   const detail = useQuery({
     queryKey: ["case", cid],
@@ -195,7 +202,11 @@ function App() {
       setError((e as Error).message);
       return false;
     } finally {
-      await Promise.all([desk.refetch(), ...(cid ? [detail.refetch()] : [])]);
+      if (suffix === "/open") await desk.refetch();
+      else {
+        void desk.refetch();
+        if (cid && tab === 0) await detail.refetch();
+      }
       setBusy(false);
     }
   };
@@ -212,7 +223,7 @@ function App() {
       <div className="login">
         {session.isError || desk.isError ? (
           <button onClick={() => location.reload()}>
-            Connection failed · Reload
+            {session.error?.message || desk.error?.message} · Reload
           </button>
         ) : (
           "Opening the rescue desk…"
@@ -221,9 +232,7 @@ function App() {
     );
   const notice = (stale || error) && (
     <div className="notice" role="alert">
-      {stale
-        ? "Refresh failed. Controls paused until the desk reconnects."
-        : error}
+      {stale ? (desk.error || detail.error)?.message : error}
       <button
         onClick={() => (stale ? location.reload() : setError(""))}
         aria-label={stale ? "Reload" : "Dismiss"}
@@ -266,7 +275,7 @@ function App() {
         <div className="max">
           <div className="brand">
             <Logo />
-            <span>Operations</span>
+            <span>Rescue operations</span>
           </div>
           <nav>
             {tabs.map((Icon, i) => (
@@ -294,7 +303,7 @@ function App() {
             }
           >
             {d.demo ? <LockKeyhole /> : <LogOut />}
-            {d.demo ? "Demo desk" : "Sign out"}
+            {d.demo ? "Sandbox sign-in" : "Sign out"}
           </button>
         </div>
       </header>
@@ -302,7 +311,16 @@ function App() {
         {notice}
         <div className="heading">
           <div>
-            <h1>{["Rescue queue", "Outcomes", "System health"][tab]}</h1>
+            <h1>
+              {
+                [
+                  "Rescue queue",
+                  "Outcomes",
+                  "Customer feedback",
+                  "System health",
+                ][tab]
+              }
+            </h1>
             <div className="sub">
               <span className={stale || d.paused ? "dot warn" : "dot"} />
               {stale
@@ -361,11 +379,18 @@ function App() {
                     {label as string}
                   </span>
                   <strong>{value as string}</strong>
-                  {i === 3 && (
-                    <small>
-                      {m.rescued} of {m.eligible}
-                    </small>
-                  )}
+                  <small>
+                    {
+                      [
+                        d.cases.filter((r) => r.state === "review" && !r.owner)
+                          .length + " need review",
+                        m.responded + " replied",
+                        m.pending + " pending writes",
+                        m.rescued + " of " + m.eligible + " accepted",
+                        "Failure to confirmation",
+                      ][i]
+                    }
+                  </small>
                 </div>
               ))}
             </div>
@@ -385,7 +410,12 @@ function App() {
                   name="awb"
                   required
                 />
-                <button disabled={disabled || d.paused}>Open shipment</button>
+                <button className="primary" disabled={disabled || d.paused}>
+                  {busy ? "Checking…" : "Open shipment"}
+                </button>
+                <small>
+                  Enter the AWB printed by the sandbox setup command.
+                </small>
               </form>
             )}
             <div className="filters">
@@ -454,10 +484,19 @@ function App() {
                     >
                       <span>
                         <b>{r.awb}</b>
-                        <small>{r.brand}</small>
+                        <small>
+                          {r.brand}
+                          {r.feedback ? " · " + r.feedback.stars + " ★" : ""}
+                        </small>
                       </span>
                       <span>{reasons[r.reason] || r.reason}</span>
-                      <span>{badge(r)}</span>
+                      <span>
+                        {r.restart ? (
+                          <span className="badge review">Restart request</span>
+                        ) : (
+                          badge(r)
+                        )}
+                      </span>
                       <span>{age(d.now, r.failed)}</span>
                     </button>
                   ))}
@@ -499,12 +538,20 @@ function age(now: string, then: string) {
 }
 
 type Props = { c: Detail; d: Desk; act: Act; disabled: boolean };
-function Thread({ c, customer = false }: { c: Detail; customer?: boolean }) {
+function Thread({
+  c,
+  customer = false,
+  pending,
+}: {
+  c: Detail;
+  customer?: boolean;
+  pending?: string;
+}) {
   const ref = useRef<HTMLDivElement>(null);
   useEffect(() => {
     const el = ref.current;
     if (el) el.scrollTop = el.scrollHeight;
-  }, [c.messages.length]);
+  }, [c.messages.length, pending]);
   return (
     <div className="thread" ref={ref} role="log">
       {c.messages.map((m, i) => {
@@ -532,12 +579,24 @@ function Thread({ c, customer = false }: { c: Detail; customer?: boolean }) {
           </div>
         );
       })}
-      {!c.messages.length && <p>No messages yet.</p>}
+      {pending && (
+        <div className="msg mine" role="status">
+          <span>Sending · Checking request…</span>
+          <div>{pending}</div>
+        </div>
+      )}
+      {!c.messages.length && (
+        <p>
+          {c.state === "received"
+            ? "This report was imported. Open the shipment to check eligibility and begin the chat."
+            : "No messages yet."}
+        </p>
+      )}
     </div>
   );
 }
 function CasePane({ c, d, act, disabled, back }: Props & { back: () => void }) {
-  const [history, setHistory] = useState(false),
+  const [history, setHistory] = useState("chat"),
     [reply, setReply] = useState("menu"),
     [reason, setReason] = useState("no_reply");
   const control = (action: string, ask?: string) =>
@@ -572,13 +631,21 @@ function CasePane({ c, d, act, disabled, back }: Props & { back: () => void }) {
           <span>
             {c.brand} · {languages[c.language]} ·{" "}
             {c.owner === "you"
-              ? "Assigned to you"
+              ? "You · " + c.alias
               : c.owner
                 ? "Assigned"
                 : "Unassigned"}
           </span>
         </div>
-        {canClaim ? (
+        {c.state === "received" && !d.demo && !c.blocked ? (
+          <button
+            className="primary"
+            disabled={disabled || d.paused}
+            onClick={() => act("/open", { awb: c.awb })}
+          >
+            Open shipment
+          </button>
+        ) : canClaim ? (
           <button
             className="primary"
             disabled={disabled}
@@ -618,21 +685,44 @@ function CasePane({ c, d, act, disabled, back }: Props & { back: () => void }) {
       </div>
       <div className="sectionTabs">
         <button
-          className={!history ? "chosen" : ""}
-          onClick={() => setHistory(false)}
+          className={history === "chat" ? "chosen" : ""}
+          onClick={() => setHistory("chat")}
         >
           <MessagesSquare />
           Conversation
         </button>
         <button
-          className={history ? "chosen" : ""}
-          onClick={() => setHistory(true)}
+          className={history === "log" ? "chosen" : ""}
+          onClick={() => setHistory("log")}
         >
           <Clock3 />
           Timeline
         </button>
+        <button
+          className={history === "delivery" ? "chosen" : ""}
+          onClick={() => setHistory("delivery")}
+        >
+          <Truck />
+          Delivery
+        </button>
       </div>
-      {history ? (
+      {c.restart && (
+        <div className="flag">
+          Restart requested · Outbound remains blocked pending consent review.
+        </div>
+      )}
+      {c.feedback && (
+        <details className="flag">
+          <summary>
+            {c.feedback.stars} / 5 ·{" "}
+            {c.feedback.sentiment || "Analysis pending"} · View feedback
+          </summary>
+          {c.comment || "No comment"}
+        </details>
+      )}
+      {history === "delivery" ? (
+        <Delivery id={c.id} />
+      ) : history === "log" ? (
         <ol className="timeline">
           {c.events.map((e, i) => (
             <li key={i}>
@@ -650,7 +740,7 @@ function CasePane({ c, d, act, disabled, back }: Props & { back: () => void }) {
       ) : (
         <Thread c={c} />
       )}
-      {mine && c.hold ? (
+      {mine && c.hold && !c.followup ? (
         <div className="foot">
           Write history protected · Check the timeline. No further changes
           allowed.
@@ -780,18 +870,26 @@ function Customer({
 }: Props & { selectCase: (id: string) => void }) {
   const [draft, setDraft] = useState(""),
     [sending, setSending] = useState(false);
+  const [inflight, setInflight] = useState<{
+    text: string;
+    count: number;
+  } | null>(null);
+  const lang = phrases(c);
   const composed = useRef({ version: c.version, id: crypto.randomUUID() });
   const t = strings[c.language] || strings.en;
   const send = async (value: string, typed = false) => {
-    if (!value.trim() || disabled || sending) return;
+    if (!value.trim() || disabled || sending) return false;
     setSending(true);
+    setInflight({ text: value, count: c.messages.length });
     const ok = await act("/cases/" + c.id + "/messages", {
       text: value.trim(),
       version: typed ? composed.current.version : c.version,
       client_id: typed ? composed.current.id : crypto.randomUUID(),
     });
     if (ok && typed) setDraft("");
+    setInflight(null);
     setSending(false);
+    return ok;
   };
   const available =
     c.current &&
@@ -801,15 +899,21 @@ function Customer({
     available &&
     !d.paused &&
     !c.owner &&
-    !["review", "confirmed", "pending"].includes(c.state);
+    (c.timedOut || !["review", "confirmed", "pending"].includes(c.state));
+  const after = available && !c.owner && c.state === "confirmed" && !d.paused;
+  const showRating =
+    c.blocked ||
+    ["closed", "cancelled", "rejected"].includes(c.state) ||
+    (after && c.question === "thanks");
+
   const choices =
     c.state === "awaiting"
       ? [
           [t[0], c.language === "en" ? "yes" : t[0]],
           [t[1], t[1]],
         ]
-      : c.reason === "ADDRESS_ISSUE" && d.demo
-        ? [["12 Lake Rd, near Park, 560001", "12 Lake Rd, near Park, 560001"]]
+      : c.reason === "ADDRESS_ISSUE"
+        ? []
         : [
             ...(c.reason === "COD_NOT_READY"
               ? [[t[7], t[7]]]
@@ -834,7 +938,7 @@ function Customer({
           <Globe2 />
           <select
             aria-label="Language"
-            disabled={!active || disabled}
+            disabled={!available || disabled || d.paused}
             value={c.language}
             onChange={(e) => send(languages[e.target.value])}
           >
@@ -864,10 +968,32 @@ function Customer({
         </select>
         <ChevronDown />
       </div>
-      <Thread c={c} customer />
+      <Thread
+        c={c}
+        customer
+        pending={
+          inflight?.count === c.messages.length ? inflight.text : undefined
+        }
+      />
+      {showRating && <Rating {...{ c, act, disabled }} />}
       {available ? (
         <>
           <div className="quick">
+            {after && c.question !== "thanks" && (
+              <>
+                <button disabled={disabled} onClick={() => send("no")}>
+                  {lang[6]}
+                </button>
+                <button disabled={disabled} onClick={() => send("human")}>
+                  {lang[7]}
+                </button>
+              </>
+            )}
+            {active &&
+              c.reason === "ADDRESS_ISSUE" &&
+              c.state !== "awaiting" && (
+                <Address c={c} disabled={disabled} send={send} demo={d.demo} />
+              )}
             {active &&
               choices.map(([label, value], i) => (
                 <button
@@ -890,7 +1016,19 @@ function Customer({
                 {t[3]}
               </button>
             )}
-            {!active && <span>{d.paused ? "Replies paused" : title(c)}</span>}
+            {!active && (
+              <span role="status">
+                {d.paused
+                  ? "Replies paused"
+                  : c.owner
+                    ? lang[16] + " " + c.alias
+                    : c.state === "review"
+                      ? lang[15]
+                      : c.state === "pending"
+                        ? "Checking TMS · no confirmation yet"
+                        : title(c)}
+              </span>
+            )}
             <button disabled={disabled} onClick={() => send("STOP")}>
               {t[9]}
             </button>
@@ -936,59 +1074,8 @@ function Report({ d, act, disabled, tab }: Omit<Props, "c"> & { tab: number }) {
   const issues = d.cases.filter((r) =>
     ["review", "rejected", "cancelled"].includes(r.state),
   );
-  if (tab === 1)
-    return (
-      <div className="report">
-        <section>
-          <h2>Shipment funnel</h2>
-          {Object.entries({
-            Eligible: m.eligible,
-            Contacted: m.contacted,
-            Responded: m.responded,
-            Resolved: m.resolved,
-            Rescued: m.rescued,
-          }).map(([k, v]) => (
-            <div className="meter" key={k}>
-              {k}
-              <b>{v}</b>
-              <div>
-                <div style={{ width: rate(v, m.eligible) }} />
-              </div>
-            </div>
-          ))}
-          <p>
-            Each eligible shipment counts once. Returns and opt-outs earn no
-            rescue credit.
-          </p>
-        </section>
-        <section>
-          <h2>Rescue rate</h2>
-          {[
-            ["Overall", m.eligible],
-            ["Among contacted", m.contacted],
-            ["Among respondents", m.responded],
-          ].map(([label, total]) => (
-            <p key={label}>
-              {label}
-              <b>{rate(m.rescued, +total)}</b>
-            </p>
-          ))}
-          <p>
-            Eligible in the last hour{" "}
-            <b>
-              {rate(m.recent, m.hour)} · {m.recent}/{m.hour}
-            </b>
-          </p>
-          <p>
-            Delivered <b>Awaiting courier data</b>
-          </p>
-          <p>
-            Resolved means the customer confirmed a valid recovery. Rescued
-            means the TMS accepted it.
-          </p>
-        </section>
-      </div>
-    );
+  if (tab === 1) return <Outcomes d={d} />;
+  if (tab === 2) return <FeedbackPanel d={d} />;
   return (
     <div className="report">
       <section>
@@ -1008,6 +1095,12 @@ function Report({ d, act, disabled, tab }: Omit<Props, "c"> & { tab: number }) {
         </p>
         <p>
           With operators <b>{issues.filter((r) => r.owner).length}</b>
+        </p>
+        <p>
+          Writes retried <b>{m.retried}</b>
+        </p>
+        <p>
+          Receipts recovered <b>{m.reconciled}</b>
         </p>
         <button
           disabled={!m.pending || disabled || d.paused}
@@ -1034,6 +1127,18 @@ function Report({ d, act, disabled, tab }: Omit<Props, "c"> & { tab: number }) {
         {!Object.keys(m.errors).length && (
           <p>No write errors recorded for this desk.</p>
         )}
+        <h2>Restart requests</h2>
+        {d.cases
+          .filter((r) => r.restart)
+          .map((r) => (
+            <p key={r.id}>
+              <a href={"/ops?case=" + r.id}>
+                {r.awb} · {r.brand}
+              </a>
+              Consent review
+            </p>
+          ))}
+        {!d.cases.some((r) => r.restart) && <p>No requests pending.</p>}
         <h2>Review queue</h2>
         {issues.map((r) => (
           <p key={r.id}>

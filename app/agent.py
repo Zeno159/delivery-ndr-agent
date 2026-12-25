@@ -37,6 +37,16 @@ SWITCH = {
     "tamil": "ta",
     "தமிழ்": "ta",
 }
+
+
+def switch_language(v):
+    match = re.fullmatch(
+        r"(?:please )?(?:(?:switch|change|set|use|speak|reply|talk)(?: (?:my |the )?language)?(?: to| in)? |language[: ]+)?(tamil|english|hindi|hinglish|हिंदी|हिन्दी|தமிழ்)(?: please| mein| में| மொழி)?",
+        v,
+    )
+    return SWITCH.get(match[1]) if match else None
+
+
 CHOICES = {"1": "slot", "2": "address", "3": "prepaid", "4": "return", "5": "human"}
 SLOTS = {
     "morning": r"\bmornings?\b|\bsuba[h]?\b|सुबह|காலை",
@@ -170,7 +180,7 @@ def interpret(raw, now, prior, *, menu=False, waiting=False):
     if re.search(UNTRUSTED, v):
         return Plan("redirect")
     if re.search(r"\b(human|operator|support|agent|representative|madad)\b|सहायता|इंसान|உதவி", v):
-        return Plan("review")
+        return Plan("handoff")
     if re.search(
         r"idiot|useless|pagal|stupid|go to hell|be+ka+a?r|shut up|बेवकूफ|बेकार|பயனற்ற|முட்டாள்", v
     ):

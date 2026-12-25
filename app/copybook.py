@@ -5,6 +5,60 @@ import unicodedata
 
 LANGS = ("en", "hinglish", "hi", "ta")
 COPY = {
+    "intro": (
+        "Hi, I’m Dellivery’s automated delivery assistant. You can change the language above.",
+        "Namaste, main Dellivery ka automated delivery assistant hoon. Aap upar language badal sakte hain.",
+        "नमस्ते, मैं Dellivery का स्वचालित डिलीवरी सहायक हूँ। आप ऊपर भाषा बदल सकते हैं।",
+        "வணக்கம், நான் Dellivery தானியங்கி விநியோக உதவியாளர். மேலே மொழியை மாற்றலாம்.",
+    ),
+    "handoff": (
+        "I’ve asked our support team to join this chat. You can leave a message while you wait.",
+        "Support team ko bula liya hai. Koi jald hi yahan aapse baat karega. Tab tak aap message bhej sakte hain.",
+        "सहायता टीम को बता दिया है। कोई सदस्य जल्द ही यहाँ आपसे जुड़ेगा। तब तक आप संदेश भेज सकते हैं।",
+        "உதவிக் குழுவிடம் தெரிவித்துள்ளேன். ஒருவர் விரைவில் இந்த உரையாடலில் இணைவார். அதுவரை செய்தி அனுப்பலாம்.",
+    ),
+    "joined": (
+        "Hello, I’m {alias} from Dellivery support. How can I help you?",
+        "Namaste, main {alias} hoon, Dellivery support se. Kaise madad karoon?",
+        "नमस्ते, मैं Dellivery सहायता टीम से {alias} हूँ। कैसे मदद करूँ?",
+        "வணக்கம், நான் Dellivery உதவிக் குழுவின் {alias}. உங்களுக்கு எப்படி உதவலாம்?",
+    ),
+    "more": (
+        "Can I help with anything else?",
+        "Aur koi madad chahiye?",
+        "क्या किसी और चीज़ में मदद चाहिए?",
+        "வேறு உதவி வேண்டுமா?",
+    ),
+    "describe_issue": (
+        "What else can I help with? You can also ask for an operator.",
+        "Aur kis cheez mein madad chahiye? Aap operator ko bhi bula sakte hain.",
+        "और किस चीज़ में मदद चाहिए? आप ऑपरेटर को भी बुला सकते हैं।",
+        "வேறு என்ன உதவி வேண்டும்? உதவிக் குழுவையும் அழைக்கலாம்.",
+    ),
+    "thanks": (
+        "Thanks for chatting with us. You can rate your experience below.",
+        "Shukriya! Neeche apna feedback de sakte hain.",
+        "धन्यवाद। आप नीचे अपना अनुभव बता सकते हैं।",
+        "நன்றி. உங்கள் கருத்தைக் கீழே பகிரலாம்.",
+    ),
+    "status_ndr": (
+        "The delivery attempt was unsuccessful.",
+        "Delivery nahi ho paayi.",
+        "डिलीवरी नहीं हो पाई।",
+        "விநியோகம் நடைபெறவில்லை.",
+    ),
+    "status_delivered": (
+        "The courier reports this parcel delivered.",
+        "Courier ne parcel delivered mark kiya hai.",
+        "कूरियर के अनुसार डिलीवरी हो गई है।",
+        "பார்சல் வழங்கப்பட்டதாகக் கூரியர் தெரிவித்துள்ளது.",
+    ),
+    "status_unknown": (
+        "I couldn’t verify the courier status. Please try again or ask for support.",
+        "Courier status verify nahi hua. Phir se try karein ya madad maangein.",
+        "स्थिति की पुष्टि नहीं हुई। फिर प्रयास करें या सहायता माँगें।",
+        "நிலையை உறுதிப்படுத்த முடியவில்லை. மீண்டும் முயலவும் அல்லது உதவி கேட்கவும்.",
+    ),
     "CUSTOMER_NOT_REACHABLE": (
         "We missed you. Which day and slot should we try again?",
         "Aapse contact nahi hua. Kis din aur kis slot mein delivery karein?",
@@ -172,6 +226,7 @@ def say(lang, code, body=None):
     slot = data.get("slot")
     house = re.search(r"[0-9]+", data.get("line1", ""))
     return COPY[code][LANGS.index(lang)].format(
+        alias=data.get("alias", ""),
         date=data.get("date", ""),
         slot=COPY[slot][LANGS.index(lang)] if slot else "",
         house="••" + house[0][-1:] if house else "••",
