@@ -174,3 +174,18 @@ class Message(Base):
         UniqueConstraint("case", "turn", "role"),
         UniqueConstraint("case", "client_id", name="uq_client_turn"),
     )
+
+
+class Feedback(Base):
+    __tablename__ = "feedback"
+    case: Mapped[str] = mapped_column(
+        ForeignKey("ndr_cases.id", ondelete="CASCADE"), primary_key=True
+    )
+    stars: Mapped[int]
+    comment: Mapped[bytes]
+    created: Mapped[datetime] = mapped_column(server_default=func.now())
+    due: Mapped[datetime] = mapped_column(index=True)
+    sentiment: Mapped[str | None]
+    issue: Mapped[str | None]
+    source: Mapped[str | None]
+    __table_args__ = (CheckConstraint("stars BETWEEN 1 AND 5"),)

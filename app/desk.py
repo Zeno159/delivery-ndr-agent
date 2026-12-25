@@ -17,12 +17,13 @@ from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, SecretStr
 from sqlalchemy import func, select
+from sqlalchemy.orm import load_only
 
 from . import demo, workflow
 from .agent import is_stop
 from .chat import turn
 from .copybook import say
-from .db import Audit, Case, Message, Shipment, Tenant, Write, record, uid
+from .db import Audit, Case, Feedback, Message, Shipment, Suppression, Tenant, Write, record, uid
 from .extract import cooldown
 from .outbox import ACTIVE, Dispatcher
 from .policy import greeting, paused, paused_for, save, schedule
@@ -56,6 +57,22 @@ class Command(Version):
     action: Literal["claim", "send", "release", "close", "handoff", "transfer"]
     template: str = "menu"
     reason: Literal["no_reply", "disputed", "duplicate", "other"] = "other"
+
+
+class Rating(BaseModel):
+    stars: int = Field(ge=1, le=5, strict=True)
+    comment: str = Field(default="", max_length=600)
+
+
+def feedback_data(f):
+    if f is None:
+        return None
+    return {"stars": f.stars, "sentiment": f.sentiment, "issue": f.issue, "source": f.source}
+
+
+def operator_name(vault, actor):
+    names = ("Asha", "Kiran", "Neha", "Rahul", "Meera", "Riya", "Arun", "Dev")
+    return names[int(vault.digest("alias", actor)[:4], 16) % len(names)]
 
 
 class Pause(BaseModel):
@@ -99,20 +116,20 @@ async def checked(s, tenant, cid):
     return c, ship
 
 
+HELD_CASES = ("pending", "confirmed", "cancelled", "rejected")
+
+
+def protected_write(case_id):
+    return (
+        select(Write.key)
+        .where(Write.case == case_id, Write.state.in_(("review", "sent", *HELD_CASES)))
+        .exists()
+    )
+
+
 async def held(s, c):
     # Preserve receipt evidence. Releasing the bot cannot authorize a competing write.
-    return c.state in ("pending", "confirmed", "cancelled", "rejected") or bool(
-        await s.scalar(
-            select(Write.key)
-            .where(
-                Write.case == c.id,
-                Write.state.in_(
-                    ("review", "pending", "sent", "confirmed", "cancelled", "rejected")
-                ),
-            )
-            .limit(1)
-        )
-    )
+    return c.state in HELD_CASES or bool(await s.scalar(select(protected_write(c.id))))
 
 
 def overview(c, ship, actor):
@@ -130,6 +147,19 @@ def overview(c, ship, actor):
     }
 
 
+def load_only_fields():
+    return load_only(
+        Case.id,
+        Case.reason,
+        Case.state,
+        Case.brand,
+        Case.language,
+        Case.owner,
+        Case.failed_at,
+        Case.event,
+    )
+
+
 async def snapshot(s, tenant, actor):
     now = datetime.now(IST)
     t = await s.get(Tenant, tenant)
@@ -138,18 +168,33 @@ async def snapshot(s, tenant, actor):
     demo_mode = tenant.startswith("demo:")
     rows = (
         await s.execute(
-            select(Case, Shipment)
-            .join(Shipment)
+            select(Case, Shipment, Feedback)
+            .join(Shipment, Case.shipment == Shipment.id)
+            .outerjoin(Feedback, Feedback.case == Case.id)
+            .options(
+                load_only_fields(),
+                load_only(Shipment.id, Shipment.awb, Shipment.eligible_at, Shipment.current_event),
+                load_only(
+                    Feedback.case,
+                    Feedback.stars,
+                    Feedback.sentiment,
+                    Feedback.issue,
+                    Feedback.source,
+                ),
+            )
             .where(Shipment.tenant == tenant)
             .order_by(Case.failed_at.desc(), Case.id)
         )
     ).all()
-    items = {c.id: overview(c, ship, actor) for c, ship in rows}
+    items = {
+        c.id: {**overview(c, ship, actor), "feedback": feedback_data(f)} for c, ship, f in rows
+    }
+    rows = [(c, ship) for c, ship, _ in rows]
     eligible = {ship.id: ship.eligible_at for c, ship in rows if ship.eligible_at}
     ids = {c.id: ship.id for c, ship in rows}
     writes = (
         await s.execute(
-            select(Write.case, Write.state, Write.action)
+            select(Write.case, Write.state, Write.action, Write.tries, Write.evidence)
             .join(Case)
             .join(Shipment)
             .where(Shipment.tenant == tenant)
@@ -158,7 +203,11 @@ async def snapshot(s, tenant, actor):
     ).all()
     pending = 0
     rescued = set()
-    for cid, state, action in writes:
+    retried = reconciled = 0
+    for cid, state, action, tries, evidence in writes:
+        retried += tries > 1
+        reconciled += evidence == "reconciled"
+        items[cid]["action"] = action
         items[cid]["write"] = state
         pending += state in ACTIVE
         if action in ACTIONS and state == "confirmed" and ids[cid] in eligible:
@@ -174,6 +223,7 @@ async def snapshot(s, tenant, actor):
                 Shipment.tenant == tenant,
                 Audit.step.in_(
                     [
+                        "reconsent_requested",
                         "opening_posted",
                         "inbound",
                         "customer_confirmed",
@@ -191,10 +241,12 @@ async def snapshot(s, tenant, actor):
             .group_by(Audit.case, Audit.step)
         )
     ).all()
-    actionable = {cid for cid, _, action in writes if action in ACTIONS}
+    actionable = {cid for cid, _, action, _, _ in writes if action in ACTIONS}
     for cid, step, at, count in events:
         sid = ids[cid]
-        if step == "opening_posted":
+        if step == "reconsent_requested":
+            items[cid]["restart"] = True
+        elif step == "opening_posted":
             contacted.add(sid)
         elif step == "inbound":
             responded.add(sid)
@@ -203,6 +255,16 @@ async def snapshot(s, tenant, actor):
                 resolved[sid] = min(at, resolved.get(sid, at))
         else:
             errors[step] += count
+    # Attribute each shipment to its first eligible case once for cohort charts.
+    cohorts = {}
+    for c, ship in rows:
+        if ship.id in eligible and c.failed_at == eligible[ship.id]:
+            cohorts[ship.id] = {
+                "failed": c.failed_at,
+                "reason": c.reason,
+                "rescued": ship.id in rescued,
+                "responded": ship.id in responded,
+            }
     hour = {sid for sid, at in eligible.items() if at >= now - timedelta(hours=1)}
     durations = [max(0, (at - eligible[sid]).total_seconds()) for sid, at in resolved.items()]
     providers = []
@@ -213,12 +275,15 @@ async def snapshot(s, tenant, actor):
             providers.append("gemini")
     return {
         "cases": list(items.values()),
+        "cohorts": list(cohorts.values()),
         "demo": demo_mode,
         "now": now,
         "paused": t.paused or paused(),
         "locked": paused(),
         "nextDay": demo.next_day(),
         "metrics": {
+            "retried": retried,
+            "reconciled": reconciled,
             "eligible": len(eligible),
             "contacted": len(contacted & eligible.keys()),
             "responded": len(responded & eligible.keys()),
@@ -312,12 +377,102 @@ def mount_desk(app, services):
         cid, _ = await workflow.start(TMS(db, vault, http, tenant), data.awb)
         return {"id": cid}
 
+    @router.post("/cases/{cid}/feedback", status_code=201)
+    async def feedback(request: Request, cid: str, data: Rating):
+        db, vault, _ = services()
+        tenant, _ = auth(request, vault)
+        async with db.begin() as s:
+            c, ship = await checked(s, tenant, cid)
+            if c.state not in (
+                "confirmed",
+                "closed",
+                "suppressed",
+                "review",
+                "rejected",
+                "cancelled",
+            ) and not await blocked(s, ship):
+                raise Conflict()
+            if await s.get(Feedback, cid):
+                raise Conflict()
+            s.add(
+                Feedback(
+                    case=cid,
+                    stars=data.stars,
+                    comment=vault.seal(data.comment.strip()),
+                    due=datetime.now(IST) + timedelta(minutes=2),
+                )
+            )
+            record(s, c, "feedback_received")
+        return {"ok": True}
+
+    @router.post("/cases/{cid}/restart", status_code=202)
+    async def restart(request: Request, cid: str):
+        db, vault, _ = services()
+        tenant, _ = auth(request, vault)
+        async with db.begin() as s:
+            c, ship = await checked(s, tenant, cid)
+            if not await blocked(s, ship):
+                raise Conflict()
+            if not await s.scalar(
+                select(Audit.id)
+                .where(Audit.case == cid, Audit.step == "reconsent_requested")
+                .limit(1)
+            ):
+                record(s, c, "reconsent_requested")
+        return {"ok": True}
+
+    @router.get("/cases/{cid}/delivery")
+    async def delivery(request: Request, cid: str):
+        db, vault, http = services()
+        tenant, _ = auth(request, vault)
+        async with db() as s:
+            _c, ship = await checked(s, tenant, cid)
+        obj = await TMS(db, vault, http, tenant).shipment(ship.awb)
+        # Allow only status codes and ISO timestamps. Courier notes can contain PII.
+        import re
+
+        def code(value):
+            return (
+                value
+                if isinstance(value, str) and re.fullmatch("[A-Z_]{2,48}", value)
+                else "UNKNOWN"
+            )
+
+        def event(row):
+            raw = row.get("at") or row.get("timestamp")
+            try:
+                at = datetime.fromisoformat(raw)
+            except (TypeError, ValueError):
+                at = None
+            return {"event": code(row.get("event")), "at": at}
+
+        return {
+            "status": code(obj.get("status")),
+            "events": [event(e) for e in obj["timeline"] if isinstance(e, dict)],
+            "checked": datetime.now(IST),
+        }
+
     @router.get("/cases/{cid}")
     async def detail(request: Request, cid: str):
         db, vault, _ = services()
         tenant, actor = auth(request, vault)
         async with db() as s:
-            c, ship = await checked(s, tenant, cid)
+            result = (
+                await s.execute(
+                    select(Case, Shipment, Feedback, Suppression.at, protected_write(Case.id))
+                    .join(Shipment, Case.shipment == Shipment.id)
+                    .outerjoin(Feedback, Feedback.case == Case.id)
+                    .outerjoin(
+                        Suppression,
+                        (Suppression.tenant == Shipment.tenant)
+                        & (Suppression.recipient == Shipment.recipient),
+                    )
+                    .where(Case.id == cid, Shipment.tenant == tenant)
+                )
+            ).one_or_none()
+            if not result:
+                raise LookupError()
+            c, ship, f, suppressed_at, has_write = result
             messages = await s.scalars(
                 select(Message).where(Message.case == cid).order_by(Message.id)
             )
@@ -327,14 +482,25 @@ def mount_desk(app, services):
                 .where(Case.shipment == ship.id)
                 .order_by(Audit.id)
             )
+            events = events.all()
             return dict(
+                feedback=feedback_data(f),
+                comment=vault.open(f.comment) if f else None,
+                restart=any(a.step == "reconsent_requested" and ev == c.event for a, ev in events),
+                timedOut=bool(
+                    events
+                    and events[-1][0].step == "silence_handoff"
+                    and tenant.startswith("demo:")
+                ),
+                alias=operator_name(vault, c.owner) if c.owner else None,
                 **overview(c, ship, actor),
                 version=version(vault, c),
-                blocked=await blocked(s, ship),
+                blocked=suppressed_at is not None,
                 deadline=c.deadline,
                 reminder=c.reminder,
                 question=c.question,
-                hold=await held(s, c),
+                hold=c.state in HELD_CASES or has_write,
+                followup=bool(c.state == "review" and c.committed),
                 templates={k: say(c.language, k) for k in CODES},
                 messages=[
                     {"at": m.at, "role": m.role, "text": vault.open(m.content)} for m in messages
@@ -356,22 +522,26 @@ def mount_desk(app, services):
         db, vault, http = services()
         tenant, _ = auth(request, vault)
         async with db() as s:
-            c, ship = await checked(s, tenant, cid)
-
-            if not is_stop(data.text):
-                if await s.scalar(
-                    select(Message.id).where(
-                        Message.case == cid, Message.client_id == str(data.client_id)
+            result = (
+                await s.execute(
+                    select(Case, Shipment.current_event, Message.id)
+                    .join(Shipment, Case.shipment == Shipment.id)
+                    .outerjoin(
+                        Message,
+                        (Message.case == Case.id) & (Message.client_id == str(data.client_id)),
                     )
-                ):
+                    .where(Case.id == cid, Shipment.tenant == tenant)
+                )
+            ).one_or_none()
+            if not result:
+                raise LookupError()
+            c, event, seen = result
+            if not is_stop(data.text):
+                if seen:
                     return {"ok": True}
                 if tenant.startswith("demo:") and c.turn_no >= 100:
                     raise HTTPException(429)
-                if (
-                    data.version != version(vault, c)
-                    or not data.text.strip()
-                    or c.event != ship.current_event
-                ):
+                if data.version != version(vault, c) or not data.text.strip() or c.event != event:
                     raise Conflict()
             stamp = (c.turn_no, c.revision, c.state, c.owner, c.reminded)
         await turn(db, vault, http, cid, data.text, stamp=stamp, client_id=str(data.client_id))
@@ -416,7 +586,9 @@ def mount_desk(app, services):
                 raise HTTPException(403)
             elif data.action == "handoff":
                 c.owner = None
-            elif await held(s, c):
+            elif await held(s, c) and not (
+                c.state == "review" and c.committed and data.action in ("send", "close")
+            ):
                 raise Conflict()
             elif data.action == "close":
                 c.state = "closed"
@@ -438,6 +610,21 @@ def mount_desk(app, services):
                 c.memory = vault.seal({"city": memory.get("city")})
                 schedule(c, datetime.now(IST))
                 save(s, vault, c, "agent", greeting(c))
+            if (
+                data.action in ("claim", "transfer")
+                and c.state == "review"
+                and not await paused_for(s, ship)
+                and (c.committed or not await held(s, c))
+            ):
+                c.turn_no += 1
+                save(
+                    s,
+                    vault,
+                    c,
+                    "operator",
+                    say(c.language, "joined", {"alias": operator_name(vault, actor)}),
+                )
+                record(s, c, "support_joined")
             if data.action == "close":
                 record(s, c, "closure_" + data.reason)
             record(s, c, "operator_" + data.action)
@@ -491,7 +678,7 @@ def mount_desk(app, services):
 
     app.include_router(router)
     root = Path(__file__).resolve().parents[1] / "web" / "dist"
-    if root.is_dir():
+    if (root / "index.html").is_file() and (root / "assets").is_dir():
         app.mount("/assets", StaticFiles(directory=root / "assets"), name="assets")
 
         @app.get("/")

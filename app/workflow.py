@@ -64,23 +64,40 @@ def validate(action, body):
 
 
 async def blocked(s, ship):
+    guard = s.info.get("guard")
+    if guard and guard[:2] == (s.get_transaction(), ship.id):
+        return guard[3]
     return await s.get(Suppression, (ship.tenant, ship.recipient)) is not None
 
 
 async def locked(s, cid):
     # Always acquire locks in tenant -> shipment -> case -> outbox order.
-    ref = (
-        await s.execute(
-            select(Shipment.tenant, Shipment.id)
-            .join(Case, Case.shipment == Shipment.id)
-            .where(Case.id == cid)
-        )
-    ).one_or_none()
-    if not ref:
+    tenant = await s.scalar(
+        select(Tenant)
+        .join(Shipment)
+        .join(Case)
+        .where(Case.id == cid)
+        .with_for_update(of=Tenant)
+        .execution_options(populate_existing=True)
+    )
+    if not tenant:
         raise LookupError()
-    await s.get(Tenant, ref.tenant, with_for_update=True)
-    ship = await s.get(Shipment, ref.id, with_for_update=True, populate_existing=True)
-    case = await s.get(Case, cid, with_for_update=True, populate_existing=True)
+    case, ship, suppression = (
+        await s.execute(
+            select(Case, Shipment, Suppression.at)
+            .join(Shipment, Shipment.id == Case.shipment)
+            .outerjoin(
+                Suppression,
+                (Suppression.tenant == Shipment.tenant)
+                & (Suppression.recipient == Shipment.recipient),
+            )
+            .where(Case.id == cid, Shipment.tenant == tenant.id)
+            .with_for_update(of=[Shipment, Case])
+            .execution_options(populate_existing=True)
+        )
+    ).one()
+    # These flags are stable while holding the tenant lock in this transaction.
+    s.info["guard"] = (s.get_transaction(), ship.id, tenant.paused, suppression is not None)
     return case, ship
 
 

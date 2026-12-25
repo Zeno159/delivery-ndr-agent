@@ -19,6 +19,7 @@ from .chat import timers, turn
 from .db import Vault, connect
 from .demo import expire
 from .desk import mount_desk
+from .feedback import process
 from .outbox import Dispatcher
 from .tms import TMS, Rejected, Unavailable
 from .workflow import Conflict, poll_page, start
@@ -54,6 +55,7 @@ def create_app(*, db=None, vault=None, http=None, enabled=None):
                     if not await worker.run():
                         break
                     count += 1
+                await process(db, vault)
                 # Import events only. No historical contact or evaluator-key scans.
                 if poll_key := os.getenv("POLL_TMS_KEY"):
                     client = await TMS.register(db, vault, http, poll_key)
@@ -93,13 +95,39 @@ def create_app(*, db=None, vault=None, http=None, enabled=None):
 
     app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
 
+    @app.get("/index.html")
+    async def old_index():
+        from fastapi.responses import RedirectResponse
+
+        return RedirectResponse("/", status_code=308)
+
     @app.middleware("http")
     async def secure(request, call_next):
         try:
+            import time
+
+            started = time.monotonic()
             response = await call_next(request)
+            response.headers["Server-Timing"] = f"app;dur={(time.monotonic() - started) * 1000:.1f}"
         except Exception as exc:  # noqa: BLE001 - prevent raw request data in error telemetry
             logging.getLogger("ndr").error("request_failed type=%s", type(exc).__name__)
             response = JSONResponse({"detail": "Service unavailable"}, 503)
+        if (
+            response.status_code >= 400
+            and "text/html" in request.headers.get("accept", "")
+            and not request.url.path.startswith(("/api/", "/internal/", "/health/"))
+        ):
+            from fastapi.responses import HTMLResponse
+
+            code = response.status_code
+            label = {404: "Page not found", 405: "Method unavailable", 403: "Access denied"}.get(
+                code, "Service unavailable" if code >= 500 else "Request failed"
+            )
+            response = HTMLResponse(
+                f"""<!doctype html><meta name="viewport" content="width=device-width"><title>{code} · Dellivery</title>
+            <body style="margin:12vh 10vw;background:#f4f6f4;color:#122e30;font:18px system-ui"><b>Dellivery / Operations</b><h1>{code} · {label}</h1><p>Check the address or return to your shipments.</p><a style="color:#00685b" href="/">Open the rescue queue</a></body>""",
+                status_code=code,
+            )
         response.headers["Cache-Control"] = "no-store"
         response.headers["Content-Security-Policy"] = (
             "default-src 'self'; style-src 'self' 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'"
@@ -123,6 +151,10 @@ def create_app(*, db=None, vault=None, http=None, enabled=None):
             code = 409
         if isinstance(exc, LookupError):
             code = 404
+        if isinstance(exc, Unavailable):
+            return JSONResponse(
+                {"detail": "TMS unavailable"}, code, headers={"Retry-After": str(exc.delay)}
+            )
         return JSONResponse({"detail": "Request could not be completed"}, code)
 
     @app.get("/health/live")
@@ -132,7 +164,7 @@ def create_app(*, db=None, vault=None, http=None, enabled=None):
     @app.get("/health/ready")
     async def ready():
         async with db() as s:
-            await s.execute(text("SELECT 1 FROM outbox LIMIT 1"))
+            await s.execute(text("SELECT 1 FROM outbox, feedback LIMIT 0"))
         return {"ok": True}
 
     @app.post("/internal/jobs/run-due")

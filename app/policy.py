@@ -16,6 +16,9 @@ def paused():
 
 
 async def paused_for(s, ship):
+    guard = s.info.get("guard")
+    if guard and guard[:2] == (s.get_transaction(), ship.id):
+        return paused() or guard[2]
     return paused() or (await s.get(Tenant, ship.tenant)).paused
 
 
@@ -64,4 +67,4 @@ def greeting(c):
         text = {"en": "Hello. ", "hi": "नमस्ते। ", "hinglish": "Namaste. ", "ta": "வணக்கம். "}[
             c.language
         ] + text
-    return text
+    return say(c.language, "intro") + " " + text

@@ -88,6 +88,7 @@ async def seed(s, vault, tenant):
     now = datetime.now(workflow.IST)
     s.add(Tenant(id=tenant, credential=vault.seal("practice")))
     await s.flush()
+    ships, cases, history = [], [], []
     for suffix, brand, reason, lang, minutes, kind in SAMPLES:
         at = now - timedelta(minutes=minutes)
         awb = "DL-" + suffix
@@ -103,8 +104,7 @@ async def seed(s, vault, tenant):
             "opted_out": False,
             "timeline": [{"event": "NDR"}],
         }
-        s.add(ship)
-        await s.flush()
+        ships.append(ship)
         c = Case(
             id=uid(),
             shipment=ship.id,
@@ -119,16 +119,15 @@ async def seed(s, vault, tenant):
             revision=0,
             memory=vault.seal({"city": "Bengaluru"}),
         )
-        s.add(c)
-        await s.flush()
+        cases.append(c)
 
         def event(step, seconds=0, c=c, at=at):
-            s.add(
+            history.append(
                 Audit(case=c.id, at=at + timedelta(seconds=seconds), step=step, revision=c.revision)
             )
 
         def add(role, text, seconds, c=c, at=at):
-            s.add(
+            history.append(
                 Message(
                     case=c.id,
                     turn=c.turn_no,
@@ -142,7 +141,7 @@ async def seed(s, vault, tenant):
         event("eligible")
         event("opening_posted", 1)
         add("agent", greeting(c), 1)
-        schedule(c, at)
+        schedule(c, now)
         if kind:
             c.turn_no = 1
             event("inbound", 65)
@@ -152,8 +151,8 @@ async def seed(s, vault, tenant):
                     "Operator se baat karni hai" if lang == "hinglish" else "इंसान से बात करनी है",
                     65,
                 )
-                add("agent", say(lang, "review"), 67)
-                event("reply_review", 67)
+                add("agent", say(lang, "handoff"), 67)
+                event("reply_handoff", 67)
                 c.state = "review"
                 c.reminder = c.deadline = None
             else:
@@ -176,7 +175,7 @@ async def seed(s, vault, tenant):
                 c.memory = vault.seal({"city": "Bengaluru", "fields": body, "last": [action, body]})
                 add("agent", say(lang, action, body), 68)
                 event("read_back_" + action, 68)
-                schedule(c, at + timedelta(seconds=68))
+                schedule(c, now)
                 if kind != "proposal":
                     c.state = "confirmed"
                     c.turn_no = 2
@@ -187,7 +186,7 @@ async def seed(s, vault, tenant):
                     event("customer_confirmed", seconds)
                     key = uid()
                     apply(obj, action, body, key)
-                    s.add(
+                    history.append(
                         Write(
                             case=c.id,
                             key=key,
@@ -202,8 +201,16 @@ async def seed(s, vault, tenant):
                     event("pending_" + action, seconds)
                     event("sent", seconds + 1)
                     event("receipt_verified", seconds + 2)
-                    add("agent", say(lang, "ok_" + action, body), seconds + 3)
+                    add(
+                        "agent",
+                        say(lang, "ok_" + action, body) + " " + say(lang, "more"),
+                        seconds + 3,
+                    )
         ship.demo_state = vault.seal(obj)
+    # Flush by dependency layer. Avoid a separate database round trip for every fixture.
+    for batch in (ships, cases, history):
+        s.add_all(batch)
+        await s.flush()
 
 
 async def expire(db):

@@ -2,7 +2,7 @@
 
 A React, FastAPI and PostgreSQL application for handling failed deliveries. Each customer sees the proposed change in their language and confirms it before the transport management system (TMS) is updated. A durable outbox checks for an existing effect after timeouts and restarts.
 
-**Phase 5C · 25 December 2026.** Customer chat, operator desk and evaluator routes are ready for local review. Public deployment is pending. See [the discovery note](docs/discovery.md) for pilot targets, risks and scope.
+**Phase 5D · 25 December 2026.** The sandbox connection, customer chat, operator desk, feedback and evaluator routes are ready for local review. Public deployment is pending. See [the discovery note](docs/discovery.md) for pilot targets, risks and scope.
 
 ## Replay evidence
 
@@ -63,18 +63,55 @@ Open http://127.0.0.1:8000/health/ready to check the connection and schema. Open
 2. Choose DL-1047. Open **Customer chat**, enter **afternoon** to replace morning, check the updated read-back, then confirm. Inspect **Timeline** in the queue. Expect one accepted change and a rescue rate of 5/12 (42%). This example starts with a fictional customer request already awaiting confirmation.
 3. On DL-1102 choose **Take over**. Try a localized approved reply. A claim withdraws outstanding proposals. **Unassign** leaves open questions with the human queue. **Resume bot** explicitly starts a fresh question. A protected write cannot be reset through these controls. A second authenticated operator can explicitly transfer a claim. Closing records a reason.
 4. Try changing languages, asking for help or sending STOP. Practice PINs are 560001, 400001, 110001 and 600001. The sandbox checks actual serviceability. Practice sessions expire after 24 hours. A fresh browser profile starts a new exercise.
-5. Explore **Outcomes** and **Health**. The app refreshes every five seconds while visible, plus after actions. The last-hour denominator is shipments first eligible in the past hour. Median resolution runs from failure to first valid confirmation. Provider status reports configuration and cooldown only. A closed TMS circuit is not a connectivity probe. Delivery outcomes require later courier events.
+5. Explore **Outcomes** and **Health**. The queue and selected thread refresh every five seconds while visible. The chat view refreshes its shipment list every 20 seconds. Actions trigger a refresh. The last-hour denominator is shipments first eligible in the past hour. Median resolution runs from failure to first valid confirmation. Provider status reports configuration and cooldown only. A closed TMS circuit is not a connectivity probe. Delivery outcomes require later courier events.
 
 For a repeatable UI check, run `npm --prefix web run smoke` from a second terminal while the local server is running in demo mode. It launches Edge on Windows or Chrome elsewhere. Set CHROME_PATH to override. The check covers 360, 768 and 1440 pixel widths, confirmation after correction, manual operation, pause, Tamil and STOP.
 
-### Optional sandbox and deployment
+### Connect the local UI to the organizer sandbox
 
-- Configure a dedicated synthetic sandbox key in POLL_TMS_KEY and a random OPS_ACCESS_TOKEN of at least 32 characters. The initializer generates the latter on a new install. Click **Demo desk** to sign in with the operator token, then open the desired AWB. This mode can submit real sandbox mutations. Never reuse a judge credential. Customer chat is a role-play view inside the same authorized session. Keep access limited to trusted testers.
+Use a dedicated test tenant and invented details. The browser talks to FastAPI. Only FastAPI and the local setup command need the TMS key. Keep the root .env private. Never use a judge credential, a VITE_ variable or a Supabase browser key for this flow.
+
+1. Stop FastAPI. In your existing root .env, keep DATABASE_URL, MIGRATION_DATABASE_URL, CREDENTIAL_KEY and JOB_SECRET unchanged. For local HTTP use COOKIE_SECURE=false, DESK_DEMO=true and MODEL_ENABLED=false. Enable LOCAL_WORKER=true if an external scheduler is not running. Leave POLL_TMS_KEY empty on first use or keep your dedicated test key. Keep your existing OPS_ACCESS_TOKEN.
+2. From the project root run the commands below. Skip npm ci if dependencies are installed. The new migration adds feedback. Expect d2ed99a12ddd (head), nine application tables plus alembic_version. No database reset is needed.
+
+```powershell
+$python = ".\.venv\Scripts\python.exe"
+& $python -m alembic upgrade head
+& $python -m alembic current
+npm.cmd --prefix web ci
+npm.cmd --prefix web run build
+& $python -m app.sandbox
+& $python -m app
+```
+
+3. The setup command saves a new tenant key in .env if missing, generates a missing operator token and prints one synthetic AWB. Each run without --check requests **another shipment**. If creation times out, check the open reports on that tenant before repeating. If the app was running when .env changed, restart it.
+4. Verify [/health/ready](http://127.0.0.1:8000/health/ready). Open [the desk](http://127.0.0.1:8000/) → **Sandbox sign-in**. Paste only the value of OPS_ACCESS_TOKEN → **Sign in**. Paste the printed AWB into **Sandbox AWB** → **Open shipment**. The DL- numbers are isolated practice records. New reports in the feed wait for an eligibility check and explicit opening.
+5. Choose **Customer chat**. Select a proposed morning slot, send **afternoon** and read back the corrected date and slot. Confirm once. In **Queue**, compare **Timeline** (what the app did) with **Delivery** (the courier's current status and events). A pending write can still be reconciled. Do not submit another booking to force it through.
+6. In another PowerShell window at the project root run the first command below, replacing PRINTED_AWB. Expect REATTEMPT_SCHEDULED, one reattempt event and an afternoon slot after acceptance. The second command runs only isolated practice cases in a fresh browser.
+
+```powershell
+& .\.venv\Scripts\python.exe -m app.sandbox --check "PRINTED_AWB"
+npm.cmd --prefix web run smoke
+```
+
+For another synthetic case, run `python -m app.sandbox --reason ADDRESS_ISSUE --language ta` or use COD_NOT_READY or CUSTOMER_REFUSED in the activated virtual environment. The serviceability response controls which PINs work in the sandbox. To exercise the form without external calls, use DL-1172 in a fresh practice session, **Correct address**, 12 Lake Road, Park, Bengaluru, 560001, then **Check address** and confirm.
+
+### Troubleshoot and review
+
+- Try **switch language to tamil** on DL-1172 and switch back with the language selector. Try **prepaid** on DL-1185 and **return** on DL-1159. Review the proposal before confirming. A return never earns a rescue. Only a timed-out practice chat may automatically reopen. An explicit handoff or sandbox review stays with support. DL-1102 demonstrates the waiting message and a support alias when a session takes over.
+- After a confirmed change, choose **No, thanks** and leave a rating and optional comment. STOP immediately suppresses outbound replies. Feedback and a request for human review of reactivation stay available in the interface. Restart requests cannot silently remove suppression.
+- **Outcomes** shows eligible shipments by failure time and accepted rescues over 1, 6 or 24 hours. The funnel and reason breakdown cover the full desk. **Feedback** expands a star rating on demand. Feedback is encrypted, one per case. After two minutes, a worker processes up to 12 eligible records from one tenant per wake. Sentiment and potential issue categories are estimates. Confirm defects by reviewing the conversation.
+- FEEDBACK_BATCH_LLM defaults to false. Local rules require no provider. With MODEL_ENABLED=true, FEEDBACK_BATCH_LLM=true and GROQ_API_KEY configured, a sandbox batch of at least two can send only indices, stars and fixed topic codes to Groq. Single reviews, practice data and provider failures use local analysis. Enabling MODEL_ENABLED also enables the configured extraction routes.
+- If the first message does not appear, check the readiness endpoint, build the UI before starting FastAPI, confirm DESK_DEMO=true and retry with a fresh browser session. In Edge DevTools → Network, inspect the messages POST and the case GET. Compare their total duration to Server-Timing (app processing including database and TMS waits). A slow database connection can affect both. Report timings and status codes only.
+- The API uses 200 for successful reads and actions, 201 for feedback and 202 for a restart request. /index.html redirects to / with 308. The desk rejects unexpected API redirects. Missing browser routes show an HTML 404 with a return link. API failures stay JSON. Refresh on a 409 stale version, correct invalid input on 422, and respect Retry-After on throttling or unavailability. After a timeout or 5xx, check the timeline before trying again.
+
+### Deployment
+
 - The Dockerfile builds the static UI and serves it from the same origin. Build with `docker build -t ndr-rescue .`. Configure one replica, target port 8000, HTTPS ingress and COOKIE_SECURE=true. The container runs Alembic on startup. Use /health/ready to verify the database. The application needs a reachable database URL inside the container.
 - Provide DATABASE_URL, CREDENTIAL_KEY, JOB_SECRET and other server settings through the host's secret manager. Set LOCAL_WORKER=true for an always-running instance or configure the scheduled job below. Never bake .env into an image. Keep keys out of the web project. Confirm scheduler wakes, TLS, response latency and the live test hooks before submitting.
 - DESK_DEMO=false requires login. Anonymous demo capacity is capped at 250 practice tenants with cleanup after 25 hours. Limit traffic at ingress. The shared sandbox login is for the prototype. Production needs individual identities, roles and separate customer authentication.
 
-## Run one real sandbox booking
+## Optional independent sandbox check through the evaluator hooks
 
 The automated tests use a local PostgreSQL database and a fake TMS. They need no model, cloud or sandbox credentials. For a separate, optional live check, use a disposable tenant from the [organizer sandbox](https://d2fx6o52qv8n2b.cloudfront.net/). The following PowerShell commands create one tenant and exercise the two HTTP handlers in process. The TMS calls go over the network. The test creates one synthetic NDR and schedules it. It never selects an existing customer from the feed.
 
@@ -97,7 +134,7 @@ Each smoke run starts a fresh test case. If the result is pending, check the exi
 
 ## Read the implementation in this order
 
-1. app/db.py defines eight tables, an encrypted vault and the bounded connection pool. migrations/versions creates the schema and enables row-level security for server-owned tables. The server uses the table owner role. No browser database role is needed.
+1. app/db.py defines nine application tables, an encrypted vault and the bounded connection pool. migrations/versions creates the schema and enables row-level security for server-owned tables. The server uses the table owner role. No browser database role is needed.
 2. app/tms.py handles the fixed sandbox host, per-key rolling budget, jitter, Retry-After and a per-key breaker. Reads can retry. Writes only retry through app/outbox.py.
 3. app/workflow.py imports a page atomically with its checkpoint. It revalidates an AWB for outreach and saves the confirmed proposal and intended effect in the same transaction. Tenant identity is a keyed fingerprint of the supplied API key. Credential and address payloads are encrypted. Rotating a tenant API key needs an explicit identity migration.
 4. app/outbox.py acquires a 90-second lease with SKIP LOCKED. It checks the shipment before sending, stamps sent before POST, and reuses the key and identical body after a failed attempt. If a verified receipt is lost, check matching action fields plus the prior timeline and one new expected event. Contradictory evidence goes to review. A matching slot with no saved baseline cannot establish a rescue.
