@@ -10,6 +10,7 @@ if __name__ == "__main__":
     template = (root / ".env.example").read_text(encoding="utf-8")
     values = template.replace("CREDENTIAL_KEY=", "CREDENTIAL_KEY=" + Fernet.generate_key().decode())
     values = values.replace("JOB_SECRET=", "JOB_SECRET=" + secrets.token_urlsafe(32))
+    values = values.replace("OPS_ACCESS_TOKEN=", "OPS_ACCESS_TOKEN=" + secrets.token_urlsafe(32))
     try:
         with (root / ".env").open("x", encoding="utf-8") as dest:
             dest.write(values)

@@ -6,7 +6,7 @@ from datetime import timedelta
 from sqlalchemy import func, or_, select
 
 from .db import Case, Shipment, Write, record, uid
-from .policy import allows, paused
+from .policy import allows, paused_for
 from .tms import TMS, Rejected, Unavailable
 from .workflow import Conflict, blocked, locked, validate
 
@@ -108,7 +108,7 @@ class Dispatcher:
             if state == "dispatch":
                 if row.action != "opt-out" and (
                     not current
-                    or paused()
+                    or await paused_for(s, ship)
                     or not allows(case.brand, row.action)
                     or ship.current_event != case.event
                     or case.owner

@@ -6,13 +6,17 @@ from datetime import timedelta
 from pathlib import Path
 
 from .copybook import LANGS, say
-from .db import Message
+from .db import Message, Tenant
 
 BUSINESS = {"reattempt", "address", "payment-mode", "rto"}
 
 
 def paused():
     return os.getenv("OUTBOUND_PAUSED", "false").lower() == "true"
+
+
+async def paused_for(s, ship):
+    return paused() or (await s.get(Tenant, ship.tenant)).paused
 
 
 def policy(brand):
@@ -41,8 +45,17 @@ def schedule(case, now):
     case.deadline = now + timedelta(minutes=total)
 
 
-def save(s, vault, c, role, text, route="local"):
-    s.add(Message(case=c.id, turn=c.turn_no, role=role, content=vault.seal(text), route=route))
+def save(s, vault, c, role, text, route="local", client_id=None):
+    s.add(
+        Message(
+            case=c.id,
+            turn=c.turn_no,
+            role=role,
+            client_id=client_id,
+            content=vault.seal(text),
+            route=route,
+        )
+    )
 
 
 def greeting(c):

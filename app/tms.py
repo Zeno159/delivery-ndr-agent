@@ -101,6 +101,10 @@ class TMS:
                     )
 
     async def request(self, path, *, params=None, scan=False, key=None, body=None, reserved=None):
+        if self.tenant.startswith("demo:"):
+            from .demo import simulate
+
+            return await simulate(self, path, params, key, body)
         credential = reserved or await self.reserve(scan)
         headers = {"Authorization": "Bearer " + credential}
         if key:

@@ -16,3 +16,6 @@ __pycache__/
 *.dump
 *DECISIONS.md
 *.local.json
+
+web/node_modules/
+web/dist/

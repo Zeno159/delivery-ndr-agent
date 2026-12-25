@@ -45,6 +45,7 @@ class Tenant(Base):
     __tablename__ = "tenants"
     id: Mapped[str] = mapped_column(primary_key=True)
     credential: Mapped[bytes]
+    paused: Mapped[bool] = mapped_column(server_default="false")
     page: Mapped[int] = mapped_column(default=1)
     cooldown: Mapped[datetime | None]
     transient_errors: Mapped[int] = mapped_column(server_default="0")
@@ -68,6 +69,7 @@ class Shipment(Base):
     recipient: Mapped[str]
     current_event: Mapped[str | None]
     eligible_at: Mapped[datetime | None]
+    demo_state: Mapped[bytes | None]
     __table_args__ = (
         UniqueConstraint("tenant", "awb"),
         Index("ix_recipient", "tenant", "recipient"),
@@ -166,5 +168,9 @@ class Message(Base):
     turn: Mapped[int]
     role: Mapped[str]
     content: Mapped[bytes]
+    client_id: Mapped[str | None]
     route: Mapped[str]
-    __table_args__ = (UniqueConstraint("case", "turn", "role"),)
+    __table_args__ = (
+        UniqueConstraint("case", "turn", "role"),
+        UniqueConstraint("case", "client_id", name="uq_client_turn"),
+    )
