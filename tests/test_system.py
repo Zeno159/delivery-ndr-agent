@@ -272,3 +272,40 @@ async def test_missing_state_cannot_authorize_retry(lab):
     lab.remote.ship.pop("next_attempt")
     assert await lab.worker.run(key) == "review"
     assert not lab.remote.effects
+
+
+async def test_batched_page_replay_and_atomic_recipient_check(lab, monkeypatch):
+    from sqlalchemy import event
+
+    from app.db import Shipment
+
+    rows = [dict(lab.remote.row, awb=f"T{i}", ndr_id=f"n{i}") for i in range(50)]
+    rows[1]["awb"] = rows[0]["awb"]
+    rows[-1] = rows[-2]
+    rows[3]["attempt_no"] = 5
+
+    async def page(_page):
+        return rows, None
+
+    monkeypatch.setattr(lab.tms, "page", page)
+    commands = []
+
+    @event.listens_for(lab.engine.sync_engine, "before_cursor_execute")
+    def capture(conn, cursor, statement, parameters, context, many):
+        commands.append(statement.split()[0])
+
+    await poll_page(lab.tms)
+    assert len(commands) <= 10, commands
+    await poll_page(lab.tms)
+    rows.append(dict(rows[0], awb="ROLLBACK"))
+    rows[2] = dict(rows[2], customer={"phone": "9990000002"})
+    with pytest.raises(Conflict):
+        await poll_page(lab.tms)
+    async with lab.db() as s:
+        assert await s.scalar(select(func.count()).select_from(Shipment)) == 48
+        assert await s.scalar(select(func.count()).select_from(Case)) == 49
+        assert await s.scalar(select(func.count()).select_from(Audit)) == 49
+        assert (
+            await s.scalar(select(func.count()).select_from(Case).where(Case.state == "review"))
+            == 1
+        )

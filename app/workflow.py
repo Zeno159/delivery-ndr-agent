@@ -4,7 +4,7 @@ import re
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
-from sqlalchemy import select
+from sqlalchemy import select, tuple_
 from sqlalchemy.dialects.postgresql import insert
 
 from .db import Case, Shipment, Suppression, Tenant, Write, record
@@ -101,7 +101,7 @@ async def locked(s, cid):
     return case, ship
 
 
-async def ingest(s, tms, row):
+def identity(tms, row):
     try:
         failed = datetime.fromisoformat(row["attempted_at"])
         phone = re.sub("[^0-9]", "", row["customer"]["phone"])
@@ -110,35 +110,70 @@ async def ingest(s, tms, row):
         token = tms.vault.digest("recipient", tms.tenant, phone[-10:])
     except (KeyError, TypeError, ValueError):
         raise Unavailable() from None
+    return failed, token
+
+
+async def ingest(s, tms, rows):
+    """Caller holds the tenant lock. Import one page in batches, including duplicate events."""
+    if not rows:
+        return []
+    recipients, reports = {}, {}
+    for row in rows:
+        failed, token = identity(tms, row)
+        awb = row["awb"]
+        if recipients.setdefault(awb, token) != token:
+            raise Conflict()
+        reports.setdefault((awb, row["ndr_id"]), (row, failed))
     await s.execute(
         insert(Shipment)
-        .values(tenant=tms.tenant, awb=row["awb"], recipient=token)
-        .on_conflict_do_nothing()
-    )
-    ship = await s.scalar(
-        select(Shipment)
-        .where(Shipment.tenant == tms.tenant, Shipment.awb == row["awb"])
-        .with_for_update()
-    )
-    if ship.recipient != token:
-        raise Conflict()
-    case = await s.scalar(select(Case).where(Case.shipment == ship.id, Case.event == row["ndr_id"]))
-    if not case:
-        case = Case(
-            shipment=ship.id,
-            event=row["ndr_id"],
-            brand=row["brand"],
-            failed_at=failed,
-            reason=row["reason_code"],
-            language=locale(row["brand"], row["customer"].get("preferred_language")),
-            memory=tms.vault.seal({"city": (row.get("address") or {}).get("city")}),
+        .values(
+            [
+                {"tenant": tms.tenant, "awb": awb, "recipient": token}
+                for awb, token in recipients.items()
+            ]
         )
-        s.add(case)
+        .on_conflict_do_nothing(index_elements=[Shipment.tenant, Shipment.awb])
+    )
+    ships = {
+        ship.awb: ship
+        for ship in await s.scalars(
+            select(Shipment)
+            .where(Shipment.tenant == tms.tenant, Shipment.awb.in_(recipients))
+            .order_by(Shipment.id)
+            .with_for_update()
+        )
+    }
+    if any(ships[awb].recipient != token for awb, token in recipients.items()):
+        raise Conflict()
+    keys = [(ships[awb].id, event) for awb, event in reports]
+    cases = {
+        (c.shipment, c.event): c
+        for c in await s.scalars(select(Case).where(tuple_(Case.shipment, Case.event).in_(keys)))
+    }
+    added, result = [], []
+    for (awb, event), (row, failed) in reports.items():
+        ship = ships[awb]
+        case = cases.get((ship.id, event))
+        if case is None:
+            valid = row.get("attempt_no") in (1, 2) and row["reason_code"] in REASONS
+            case = Case(
+                shipment=ship.id,
+                event=event,
+                brand=row["brand"],
+                failed_at=failed,
+                reason=row["reason_code"],
+                state="received" if valid else "review",
+                language=locale(row["brand"], row["customer"].get("preferred_language")),
+                memory=tms.vault.seal({"city": (row.get("address") or {}).get("city")}),
+            )
+            added.append(case)
+        result.append((case, ship))
+    if added:
+        s.add_all(added)
         await s.flush()
-        if row.get("attempt_no") not in (1, 2) or case.reason not in REASONS:
-            case.state = "review"
-        record(s, case, "received" if case.state == "received" else "eligibility_review")
-    return case, ship
+        for case in added:
+            record(s, case, "received" if case.state == "received" else "eligibility_review")
+    return result
 
 
 async def poll_page(tms):
@@ -149,8 +184,7 @@ async def poll_page(tms):
         t = await s.get(Tenant, tms.tenant, with_for_update=True)
         if t.page != page:
             return None
-        for row in rows:
-            await ingest(s, tms, row)
+        await ingest(s, tms, rows)
         t.page = nxt or 1
     return nxt
 
@@ -162,7 +196,7 @@ async def start(tms, awb):
     state = await tms.shipment(awb)
     async with tms.db.begin() as s:
         await s.get(Tenant, tms.tenant, with_for_update=True)
-        c, ship = await ingest(s, tms, row)
+        [(c, ship)] = await ingest(s, tms, [row])
         if await paused_for(s, ship):
             record(s, c, "outbound_paused")
             return c.id, []

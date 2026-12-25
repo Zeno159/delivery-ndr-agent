@@ -503,7 +503,7 @@ def mount_desk(app, services):
                 followup=bool(c.state == "review" and c.committed),
                 templates={k: say(c.language, k) for k in CODES},
                 messages=[
-                    {"at": m.at, "role": m.role, "text": vault.open(m.content)} for m in messages
+                    {"at": m.at, "role": m.role, "text": vault.open(m.content), "route": m.route} for m in messages
                 ],
                 events=[
                     {
