@@ -1,0 +1,19 @@
+[project]
+name = "ndr-rescue"
+version = "0.2.0"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+  "SQLAlchemy>=2.0.40,<2.1", "psycopg[binary]>=3.2,<4", "alembic>=1.14,<2",
+  "httpx==0.28.1", "fastapi>=0.115,<0.140", "uvicorn>=0.34,<1",
+  "cryptography>=44", "python-dotenv>=1.0", "pydantic>=2.10,<3", "tzdata","groq>=1.0,<2","google-genai>=1.40,<4"
+]
+[project.optional-dependencies]
+dev = ["pytest>=8", "pytest-asyncio>=1.0", "ruff>=0.11"]
+[tool.setuptools]
+packages = ["app"]
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+pythonpath = ["."]
+[tool.ruff]
+line-length = 100

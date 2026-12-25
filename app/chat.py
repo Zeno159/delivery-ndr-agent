@@ -1,0 +1,277 @@
+"""Own turn sequencing in PostgreSQL. Do slow work only outside transactions."""
+
+from datetime import datetime
+
+from sqlalchemy import or_, select
+
+from . import workflow
+from .agent import SWITCH, YES, Plan, interpret, is_stop
+from .copybook import language, normal, say
+from .db import Case, record
+from .extract import classify, mask
+from .outbox import Dispatcher
+from .policy import BUSINESS, allows, locale, paused, policy, save, schedule
+from .tms import TMS, Rejected, Unavailable
+from .workflow import IST, Conflict, blocked, enqueue, locked, validate
+
+SILENT = {"messages": []}
+
+
+def message(text):
+    return {"messages": [{"text": text}]}
+
+
+async def confirm(db, vault, http, snapshot):
+    try:
+        key = await enqueue(
+            db, vault, snapshot.id, snapshot.revision, expected_turn=snapshot.turn_no
+        )
+    except Conflict:
+        async with db.begin() as s:
+            c, ship = await locked(s, snapshot.id)
+            if c.turn_no != snapshot.turn_no or await blocked(s, ship) or c.owner or paused():
+                return SILENT
+            c.state = "review"
+            record(s, c, "revalidate_failed")
+            reply = say(c.language, "review")
+            save(s, vault, c, "agent", reply)
+            return message(reply)
+    result = await Dispatcher(db, vault, http).run(key)
+    async with db.begin() as s:
+        c, ship = await locked(s, snapshot.id)
+        if (
+            c.turn_no != snapshot.turn_no
+            or c.owner
+            or paused()
+            or await blocked(s, ship)
+            or c.event != ship.current_event
+        ):
+            return SILENT
+        action, body = vault.open(snapshot.proposal)
+        code = (
+            "ok_" + action
+            if result == "confirmed"
+            else ("pending" if result in ("sent", "pending") else "review")
+        )
+        reply = say(c.language, code, body)
+        save(s, vault, c, "agent", reply)
+        record(s, c, "reply_" + code)
+        return message(reply)
+
+
+async def check_address(tms, plan):
+    if plan.code != "address":
+        return plan
+    try:
+        validate("address", plan.fields)
+        if not await tms.serviceable(plan.fields["pincode"]):
+            return Plan("pin", {k: v for k, v in plan.fields.items() if k != "pincode"})
+    except (Unavailable, Rejected, Conflict):
+        return Plan("review")
+    return plan
+
+
+async def turn(db, vault, http, cid, value):
+    if is_stop(value):
+        key = await enqueue(db, vault, cid, stop=True)
+        if key:
+            await Dispatcher(db, vault, http).run(key)
+        return SILENT
+    v = normal(value)
+    affirm = v in YES and not value.strip().endswith("?")
+    async with db.begin() as s:
+        c, ship = await locked(s, cid)
+        if await blocked(s, ship) or c.state == "suppressed":
+            if v == "start":
+                record(s, c, "reconsent_requested")
+            return SILENT
+        c.turn_no += 1
+        c.deadline = c.reminder = None
+        save(s, vault, c, "customer", value)
+        record(s, c, "inbound")
+        if (
+            c.owner
+            or c.state in ("review", "closed", "cancelled", "rejected")
+            or ship.current_event != c.event
+        ):
+            return SILENT
+        if paused():
+            c.state = "review"
+            record(s, c, "paused_for_ops")
+            return SILENT
+        switch = SWITCH.get(v)
+        if switch:
+            c.pinned = True
+            c.language = locale(c.brand, switch)
+        elif not c.pinned:
+            c.language = locale(c.brand, language(v, c.language))
+        if c.state == "pending" and not affirm:
+            reply = say(c.language, "pending")
+            record(s, c, "change_during_pending_review")
+            save(s, vault, c, "agent", reply)
+            return message(reply)
+        if c.state == "confirmed" and c.committed and vault.open(c.committed)[0] == "rto":
+            return SILENT
+        waiting = c.state == "awaiting"
+        authorized = (
+            affirm and c.state in ("awaiting", "pending", "confirmed") and c.proposal is not None
+        )
+        memory = vault.open(c.memory) if c.memory else {}
+        prior = memory.get("fields", {}).copy()
+        if memory.get("city"):
+            prior.setdefault("city", memory["city"])
+        if not authorized and waiting and not switch:
+            # Revoke the old read-back before a slow new extraction or PIN check.
+            c.revision += 1
+            c.state = "collecting"
+            c.proposal = None
+            record(s, c, "proposal_withdrawn")
+        if not authorized:
+            # If the process dies mid-turn, leave a durable deadline for human review.
+            schedule(c, datetime.now(IST))
+            c.reminder = None
+    if authorized:
+        return await confirm(db, vault, http, c)
+    if switch and waiting:
+        action, body = vault.open(c.proposal)
+        plan = Plan(action, body)
+    elif switch:
+        plan = Plan("menu")
+    elif v in {"repeat", "repeat that", "what did i choose", "पहले क्या चुना", "மீண்டும்"} and memory.get(
+        "last"
+    ):
+        action, body = memory["last"]
+        plan = Plan(action, body)
+    else:
+        plan = interpret(value, workflow.today(), prior, menu=c.question == "menu", waiting=waiting)
+        if plan.code == "unknown":
+            plan = await classify(value, c.language, workflow.today(), memory.get("recent", []))
+        if plan.code in ("no", "yes"):
+            plan = Plan("menu")
+    client = TMS(db, vault, http, ship.tenant)
+    plan = await check_address(client, plan)
+    async with db.begin() as s:
+        current, ship = await locked(s, cid)
+        if (
+            current.turn_no != c.turn_no
+            or current.revision != c.revision
+            or current.state != c.state
+            or current.owner
+            or paused()
+            or ship.current_event != current.event
+            or await blocked(s, ship)
+        ):
+            record(s, current, "late_result_discarded")
+            return SILENT
+        code = plan.code
+        if code in BUSINESS:
+            try:
+                validate(code, plan.fields)
+            except Conflict:
+                code = "invalid_day" if code == "reattempt" else "review"
+        if (
+            code == "reattempt"
+            and plan.fields["date"] == str(workflow.today())
+            and not policy(current.brand).get("same_day_verified", False)
+        ):
+            code = "review"
+        if code in BUSINESS and not allows(current.brand, code):
+            code = "review"
+        if current.committed and code in BUSINESS:
+            previous, _ = vault.open(current.committed)
+            if (
+                current.amendments >= 2
+                or previous != code
+                or code not in policy(current.brand).get("amendable", [])
+            ):
+                code = "review"
+        if code in ("pin", "invalid_day", "menu") and not switch:
+            current.clarifications += 1
+            if current.clarifications >= 2 and (code != "menu" or plan.route != "local"):
+                code = "review"
+        elif code in BUSINESS:
+            current.clarifications = 0
+        current.reminder = current.deadline = None
+        if code in BUSINESS:
+            current.revision += 1
+            current.proposal = vault.seal([code, plan.fields])
+            memory["last"] = [code, plan.fields]
+            current.state = "awaiting"
+            record(s, current, "read_back_" + code)
+        elif code in ("close_politely", "review"):
+            current.state = "closed" if code == "close_politely" else "review"
+            current.proposal = None
+        elif current.state != "confirmed":
+            current.state = "collecting"
+        if current.state in ("collecting", "awaiting"):
+            schedule(current, datetime.now(IST))
+        current.question = code
+        if plan.fields or code in ("menu", "invalid_day", "pin"):
+            memory["fields"] = plan.fields
+        memory["recent"] = (memory.get("recent", []) + [{"input": mask(value), "prompt": code}])[
+            -2:
+        ]
+        current.memory = vault.seal(memory)
+        text = say(current.language, code, plan.fields)
+        save(s, vault, current, "agent", text, plan.route)
+        record(s, current, "reply_" + code)
+        return message(text)
+
+
+async def timers(db, vault, http, now=None):
+    """Persist one silent in-chat reminder. A late worker hands off without a catch-up send."""
+    now = now or datetime.now(IST)
+    async with db() as s:
+        due = (
+            await s.scalars(
+                select(Case.id)
+                .where(or_(Case.deadline <= now, Case.reminder <= now))
+                .order_by(Case.deadline)
+                .limit(10)
+            )
+        ).all()
+    for cid in due:
+        async with db.begin() as s:
+            c, ship = await locked(s, cid)
+            if (
+                c.owner
+                or c.state not in ("collecting", "awaiting")
+                or c.event != ship.current_event
+                or await blocked(s, ship)
+            ):
+                c.deadline = c.reminder = None
+                continue
+            if c.deadline and c.deadline <= now:
+                c.state = "review"
+                c.deadline = c.reminder = None
+                record(s, c, "silence_handoff")
+                continue
+            if paused() or c.reminded or not c.reminder or c.reminder > now:
+                continue
+        try:
+            state = await TMS(db, vault, http, ship.tenant).shipment(ship.awb)
+        except (Unavailable, Rejected):
+            continue
+        async with db.begin() as s:
+            current, ship = await locked(s, cid)
+            if (
+                current.turn_no != c.turn_no
+                or current.reminded
+                or current.owner
+                or paused()
+                or not current.reminder
+                or current.reminder > now
+                or current.event != ship.current_event
+                or current.state not in ("awaiting", "collecting")
+                or await blocked(s, ship)
+            ):
+                continue
+            if state.get("status") != "NDR" or state.get("opted_out") is not False:
+                current.state = "review"
+                current.deadline = current.reminder = None
+                record(s, current, "reminder_blocked")
+                continue
+            current.reminded = True
+            current.reminder = None
+            save(s, vault, current, "reminder", say(current.language, "reminder"))
+            record(s, current, "reminder_posted")

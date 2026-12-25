@@ -1,0 +1,273 @@
+"""All changes except opt-out go through proposal -> read-back -> explicit confirmation."""
+
+import re
+from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo
+
+from sqlalchemy import select
+from sqlalchemy.dialects.postgresql import insert
+
+from .db import Case, Shipment, Suppression, Tenant, Write, record
+from .policy import allows, greeting, locale, paused, save, schedule
+from .tms import Unavailable
+
+IST = ZoneInfo("Asia/Kolkata")
+SLOTS = ("morning", "afternoon", "evening")
+REASONS = {
+    "CUSTOMER_NOT_REACHABLE": "We missed you. When should we try again?",
+    "FUTURE_DELIVERY_REQUESTED": "Which new delivery date and slot would you prefer?",
+    "ADDRESS_ISSUE": "Please provide the corrected house number, street, landmark, city and PIN.",
+    "COD_NOT_READY": "Would you like to switch to prepaid? Reply prepaid to review.",
+    "CUSTOMER_REFUSED": "Would you like to return this order? Reply return to review.",
+}
+
+
+class Conflict(Exception):
+    pass
+
+
+def today():
+    return datetime.now(IST).date()
+
+
+def validate(action, body):
+    if action == "reattempt" and set(body) == {"date", "slot", "note"}:
+        try:
+            day = datetime.strptime(body["date"], "%Y-%m-%d").date()
+        except (ValueError, TypeError):
+            raise Conflict() from None
+        if (
+            day.isoformat() == body["date"]
+            and today() <= day <= today() + timedelta(days=3)
+            and day.weekday() != 6
+            and body["slot"] in SLOTS
+            and body["note"] == "Customer confirmed"
+        ):
+            return
+    elif action == "address" and set(body) == {"line1", "city", "pincode", "landmark"}:
+        if (
+            all(isinstance(v, str) and 0 < len(v.strip()) <= 180 for v in body.values())
+            and re.fullmatch(r"[1-9][0-9]{5}", body["pincode"])
+            and re.search(r"[0-9]", body["line1"])
+        ):
+            return
+    elif (
+        action == "payment-mode"
+        and body == {"mode": "prepaid"}
+        or action == "rto"
+        and body == {"reason": "Customer confirmed return"}
+        or action == "opt-out"
+        and body == {}
+    ):
+        return
+    raise Conflict()
+
+
+async def blocked(s, ship):
+    return await s.get(Suppression, (ship.tenant, ship.recipient)) is not None
+
+
+async def locked(s, cid):
+    # Always acquire locks in tenant -> shipment -> case -> outbox order.
+    ref = (
+        await s.execute(
+            select(Shipment.tenant, Shipment.id)
+            .join(Case, Case.shipment == Shipment.id)
+            .where(Case.id == cid)
+        )
+    ).one_or_none()
+    if not ref:
+        raise LookupError()
+    await s.get(Tenant, ref.tenant, with_for_update=True)
+    ship = await s.get(Shipment, ref.id, with_for_update=True, populate_existing=True)
+    case = await s.get(Case, cid, with_for_update=True, populate_existing=True)
+    return case, ship
+
+
+async def ingest(s, tms, row):
+    try:
+        failed = datetime.fromisoformat(row["attempted_at"])
+        phone = re.sub("[^0-9]", "", row["customer"]["phone"])
+        if not failed.tzinfo or len(phone) < 10 or not row["ndr_id"] or not row["awb"]:
+            raise ValueError()
+        token = tms.vault.digest("recipient", tms.tenant, phone[-10:])
+    except (KeyError, TypeError, ValueError):
+        raise Unavailable() from None
+    await s.execute(
+        insert(Shipment)
+        .values(tenant=tms.tenant, awb=row["awb"], recipient=token)
+        .on_conflict_do_nothing()
+    )
+    ship = await s.scalar(
+        select(Shipment)
+        .where(Shipment.tenant == tms.tenant, Shipment.awb == row["awb"])
+        .with_for_update()
+    )
+    if ship.recipient != token:
+        raise Conflict()
+    case = await s.scalar(select(Case).where(Case.shipment == ship.id, Case.event == row["ndr_id"]))
+    if not case:
+        case = Case(
+            shipment=ship.id,
+            event=row["ndr_id"],
+            brand=row["brand"],
+            failed_at=failed,
+            reason=row["reason_code"],
+            language=locale(row["brand"], row["customer"].get("preferred_language")),
+            memory=tms.vault.seal({"city": (row.get("address") or {}).get("city")}),
+        )
+        s.add(case)
+        await s.flush()
+        if row.get("attempt_no") not in (1, 2) or case.reason not in REASONS:
+            case.state = "review"
+        record(s, case, "received" if case.state == "received" else "eligibility_review")
+    return case, ship
+
+
+async def poll_page(tms):
+    async with tms.db() as s:
+        page = (await s.get(Tenant, tms.tenant)).page
+    rows, nxt = await tms.page(page)
+    async with tms.db.begin() as s:
+        t = await s.get(Tenant, tms.tenant, with_for_update=True)
+        if t.page != page:
+            return None
+        for row in rows:
+            await ingest(s, tms, row)
+        t.page = nxt or 1
+    return nxt
+
+
+async def start(tms, awb):
+    row = await tms.latest(awb)
+    if not row:
+        raise LookupError()
+    state = await tms.shipment(awb)
+    async with tms.db.begin() as s:
+        await s.get(Tenant, tms.tenant, with_for_update=True)
+        c, ship = await ingest(s, tms, row)
+        if paused():
+            record(s, c, "outbound_paused")
+            return c.id, []
+        if await blocked(s, ship) or state.get("opted_out") is True:
+            if c.state == "received":
+                c.state = "suppressed"
+                record(s, c, "suppressed")
+            return c.id, []
+        if c.state != "received":
+            active = (
+                c.state == "collecting"
+                and ship.current_event == c.event
+                and not c.owner
+                and state.get("status") == "NDR"
+                and state.get("opted_out") is False
+            )
+            return c.id, ([greeting(c)] if active else [])
+        if state.get("status") != "NDR" or state.get("opted_out") is not False:
+            c.state = "review"
+            record(s, c, "stale_or_unknown")
+            return c.id, []
+        if ship.current_event and ship.current_event != c.event:
+            old = await s.scalar(
+                select(Case).where(Case.shipment == ship.id, Case.event == ship.current_event)
+            )
+            if old.failed_at >= c.failed_at or old.state in ("pending", "review"):
+                c.state = "review"
+                record(s, c, "event_conflict")
+                return c.id, []
+        ship.current_event = c.event
+        ship.eligible_at = ship.eligible_at or c.failed_at
+        c.state = "collecting"
+        record(s, c, "eligible")
+        record(s, c, "opening_posted")
+        c.question = c.reason
+        memory = tms.vault.open(c.memory) if c.memory else {}
+        memory["city"] = memory.get("city") or (state.get("address") or {}).get("city")
+        c.memory = tms.vault.seal(memory)
+        schedule(c, datetime.now(IST))
+        opening = greeting(c)
+        save(s, tms.vault, c, "agent", opening)
+        return c.id, [opening]
+
+
+async def propose(db, vault, cid, action, body, expected_revision):
+    validate(action, body)
+    if action == "opt-out":
+        raise Conflict()
+    async with db.begin() as s:
+        c, ship = await locked(s, cid)
+        if (
+            c.state not in ("collecting", "awaiting")
+            or c.owner
+            or c.revision != expected_revision
+            or ship.current_event != c.event
+            or await blocked(s, ship)
+        ):
+            raise Conflict()
+        if not allows(c.brand, action):
+            raise Conflict()
+        c.revision += 1
+        c.proposal = vault.seal([action, body])
+        c.state = "awaiting"
+        record(s, c, "read_back_" + action)
+        return c.revision
+
+
+async def enqueue(db, vault, cid, revision=None, *, stop=False, expected_turn=None):
+    async with db.begin() as s:
+        c, ship = await locked(s, cid)
+        if expected_turn is not None and c.turn_no != expected_turn:
+            raise Conflict()
+        c.reminder = c.deadline = None
+        if stop:
+            if await blocked(s, ship):
+                return None
+            s.add(Suppression(tenant=ship.tenant, recipient=ship.recipient))
+            # Cancel only unsent changes. A dispatched write still needs reconciliation.
+            outstanding = await s.execute(
+                select(Write, Case)
+                .join(Case, Case.id == Write.case)
+                .join(Shipment, Case.shipment == Shipment.id)
+                .where(
+                    Shipment.tenant == ship.tenant,
+                    Shipment.recipient == ship.recipient,
+                    Write.state == "pending",
+                    Write.tries == 0,
+                    Write.action != "opt-out",
+                )
+                .with_for_update(of=Write)
+            )
+            for pending, other in outstanding:
+                pending.state = "cancelled"
+                pending.lease = pending.expires = None
+                other.state = "suppressed"
+                record(s, other, "cancelled_on_stop", pending)
+            c.revision += 1
+            c.proposal = None
+            action, body = "opt-out", {}
+            c.state = "suppressed"
+            record(s, c, "stop")
+        else:
+            if (
+                await blocked(s, ship)
+                or c.owner
+                or c.revision != revision
+                or ship.current_event != c.event
+            ):
+                raise Conflict()
+            if c.state in ("pending", "confirmed"):
+                return await s.scalar(
+                    select(Write.key).where(Write.case == cid, Write.revision == revision)
+                )
+            if c.state != "awaiting":
+                raise Conflict()
+            action, body = vault.open(c.proposal)
+            if not allows(c.brand, action) or paused():
+                raise Conflict()
+            validate(action, body)
+            c.state = "pending"
+            record(s, c, "customer_confirmed")
+        key = vault.digest("write", ship.tenant, ship.awb, c.event, c.revision, action, body)
+        s.add(Write(key=key, case=c.id, revision=c.revision, body=vault.seal(body), action=action))
+        record(s, c, "pending_" + action)
+        return key
