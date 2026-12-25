@@ -1,0 +1,28 @@
+{
+  "name": "ndr-web",
+  "private": true,
+  "version": "0.3.0",
+  "type": "module",
+  "scripts": {
+    "build": "tsc --noEmit && vite build",
+    "smoke": "node smoke.mjs"
+  },
+  "dependencies": {
+    "@fontsource-variable/manrope": "^5.2.0",
+    "@fontsource/ibm-plex-sans": "^5.2.0",
+    "@fontsource/noto-sans-devanagari": "^5.2.0",
+    "@fontsource/noto-sans-tamil": "^5.2.0",
+    "@tanstack/react-query": "^5.90.0",
+    "lucide-react": "^0.554.0",
+    "react": "^19.2.0",
+    "react-dom": "^19.2.0"
+  },
+  "devDependencies": {
+    "@types/react": "^19.2.0",
+    "@types/react-dom": "^19.2.0",
+    "playwright-core": "^1.66.1",
+    "prettier": "^3.6.0",
+    "typescript": "^5.9.0",
+    "vite": "^7.3.0"
+  }
+}

@@ -8,7 +8,7 @@ from sqlalchemy import select
 from sqlalchemy.dialects.postgresql import insert
 
 from .db import Case, Shipment, Suppression, Tenant, Write, record
-from .policy import allows, greeting, locale, paused, save, schedule
+from .policy import allows, greeting, locale, paused_for, save, schedule
 from .tms import Unavailable
 
 IST = ZoneInfo("Asia/Kolkata")
@@ -146,7 +146,7 @@ async def start(tms, awb):
     async with tms.db.begin() as s:
         await s.get(Tenant, tms.tenant, with_for_update=True)
         c, ship = await ingest(s, tms, row)
-        if paused():
+        if await paused_for(s, ship):
             record(s, c, "outbound_paused")
             return c.id, []
         if await blocked(s, ship) or state.get("opted_out") is True:
@@ -246,6 +246,7 @@ async def enqueue(db, vault, cid, revision=None, *, stop=False, expected_turn=No
             c.proposal = None
             action, body = "opt-out", {}
             c.state = "suppressed"
+            c.owner = None
             record(s, c, "stop")
         else:
             if (
@@ -262,7 +263,7 @@ async def enqueue(db, vault, cid, revision=None, *, stop=False, expected_turn=No
             if c.state != "awaiting":
                 raise Conflict()
             action, body = vault.open(c.proposal)
-            if not allows(c.brand, action) or paused():
+            if not allows(c.brand, action) or await paused_for(s, ship):
                 raise Conflict()
             validate(action, body)
             c.state = "pending"

@@ -1,8 +1,8 @@
 # Dellivery NDR Rescue
 
-A FastAPI and PostgreSQL backend for handling failed deliveries. Each customer sees the proposed change in their language and confirms it before the transport management system (TMS) is updated. A durable outbox checks for an existing effect after timeouts and restarts.
+A React, FastAPI and PostgreSQL application for handling failed deliveries. Each customer sees the proposed change in their language and confirms it before the transport management system (TMS) is updated. A durable outbox checks for an existing effect after timeouts and restarts.
 
-**Phase 5B · 25 December 2026.** Backend and evaluator routes are implemented. The browser chat, operator console and hosted deployment are pending. See [the discovery note](docs/discovery.md) for pilot targets, risks and scope.
+**Phase 5C · 25 December 2026.** Customer chat, operator desk and evaluator routes are ready for local review. Public deployment is pending. See [the discovery note](docs/discovery.md) for pilot targets, risks and scope.
 
 ## Replay evidence
 
@@ -31,7 +31,7 @@ A separate live sandbox check used a synthetic Tamil conversation through the lo
 
 ## Start locally on Windows 11
 
-Use Python 3.12 and PostgreSQL 16. The example uses Docker Desktop for the database only. Run from the directory containing pyproject.toml in PowerShell. The local compose password is for loopback development only.
+Use Python 3.12, Node.js 24 and PostgreSQL 16. The example uses Docker Desktop for the database only. Run from the directory containing pyproject.toml in PowerShell. The local compose password is for loopback development only.
 
 ```powershell
 py -3.12 -m venv .venv
@@ -40,6 +40,8 @@ $python = ".\.venv\Scripts\python.exe"
 docker compose up -d --wait db
 docker compose exec -T db createdb -U ndr ndr_test
 & $python -m app.init_env
+npm --prefix web ci
+npm --prefix web run build
 & $python -m alembic upgrade head
 & $python -m pytest -q
 & $python -m app
@@ -53,7 +55,24 @@ On Linux use python3.12 and .venv/bin/python. The FastAPI factory can also run w
 uvicorn app.main:create_app --factory --host 0.0.0.0 --port 8000 --workers 1 --no-access-log
 ```
 
-Open http://127.0.0.1:8000/health/ready to check the connection and schema. The root path has no UI yet. Enable EVAL_ENABLED=true in .env and restart for local hook tests. Keep this flag off on other deployments until the judging environment is isolated.
+Open http://127.0.0.1:8000/health/ready to check the connection and schema. Open [the desk](http://127.0.0.1:8000/) after building the UI and starting FastAPI. Enable EVAL_ENABLED=true in .env and restart for local hook tests. Keep this flag off on other deployments until the judging environment is isolated.
+
+## Review the browser experience
+
+1. Open the desk at `/` or `/ops`. Each new browser gets 12 synthetic shipments, four example receipts and a simulated TMS. Use made-up data only. The counters describe that practice session. No cloud keys, provider calls or real bookings are involved.
+2. Choose DL-1047. Open **Customer chat**, enter **afternoon** to replace morning, check the updated read-back, then confirm. Inspect **Timeline** in the queue. Expect one accepted change and a rescue rate of 5/12 (42%). This example starts with a fictional customer request already awaiting confirmation.
+3. On DL-1102 choose **Take over**. Try a localized approved reply. A claim withdraws outstanding proposals. **Unassign** leaves open questions with the human queue. **Resume bot** explicitly starts a fresh question. A protected write cannot be reset through these controls. A second authenticated operator can explicitly transfer a claim. Closing records a reason.
+4. Try changing languages, asking for help or sending STOP. Practice PINs are 560001, 400001, 110001 and 600001. The sandbox checks actual serviceability. Practice sessions expire after 24 hours. A fresh browser profile starts a new exercise.
+5. Explore **Outcomes** and **Health**. The app refreshes every five seconds while visible, plus after actions. The last-hour denominator is shipments first eligible in the past hour. Median resolution runs from failure to first valid confirmation. Provider status reports configuration and cooldown only. A closed TMS circuit is not a connectivity probe. Delivery outcomes require later courier events.
+
+For a repeatable UI check, run `npm --prefix web run smoke` from a second terminal while the local server is running in demo mode. It launches Edge on Windows or Chrome elsewhere. Set CHROME_PATH to override. The check covers 360, 768 and 1440 pixel widths, confirmation after correction, manual operation, pause, Tamil and STOP.
+
+### Optional sandbox and deployment
+
+- Configure a dedicated synthetic sandbox key in POLL_TMS_KEY and a random OPS_ACCESS_TOKEN of at least 32 characters. The initializer generates the latter on a new install. Click **Demo desk** to sign in with the operator token, then open the desired AWB. This mode can submit real sandbox mutations. Never reuse a judge credential. Customer chat is a role-play view inside the same authorized session. Keep access limited to trusted testers.
+- The Dockerfile builds the static UI and serves it from the same origin. Build with `docker build -t ndr-rescue .`. Configure one replica, target port 8000, HTTPS ingress and COOKIE_SECURE=true. The container runs Alembic on startup. Use /health/ready to verify the database. The application needs a reachable database URL inside the container.
+- Provide DATABASE_URL, CREDENTIAL_KEY, JOB_SECRET and other server settings through the host's secret manager. Set LOCAL_WORKER=true for an always-running instance or configure the scheduled job below. Never bake .env into an image. Keep keys out of the web project. Confirm scheduler wakes, TLS, response latency and the live test hooks before submitting.
+- DESK_DEMO=false requires login. Anonymous demo capacity is capped at 250 practice tenants with cleanup after 25 hours. Limit traffic at ingress. The shared sandbox login is for the prototype. Production needs individual identities, roles and separate customer authentication.
 
 ## Run one real sandbox booking
 
@@ -83,6 +102,8 @@ Each smoke run starts a fresh test case. If the result is pending, check the exi
 3. app/workflow.py imports a page atomically with its checkpoint. It revalidates an AWB for outreach and saves the confirmed proposal and intended effect in the same transaction. Tenant identity is a keyed fingerprint of the supplied API key. Credential and address payloads are encrypted. Rotating a tenant API key needs an explicit identity migration.
 4. app/outbox.py acquires a 90-second lease with SKIP LOCKED. It checks the shipment before sending, stamps sent before POST, and reuses the key and identical body after a failed attempt. If a verified receipt is lost, check matching action fields plus the prior timeline and one new expected event. Contradictory evidence goes to review. A matching slot with no saved baseline cannot establish a rescue.
 5. app/main.py provides the gated hooks, synchronous turn handling and protected worker trigger. The adapter supports all five write types. app/chat.py stores encrypted messages and structured facts. app/agent.py interprets the turn. app/copybook.py owns the customer-facing templates. The current owner and conversation version are checked again after any network wait.
+
+6. app/desk.py handles cookie scope, controls and metrics. app/demo.py keeps sample state in its own encrypted shipment field. web/src/api.ts defines the UI contract. web/src/main.tsx renders both views.
 
 ## Background work and Supabase
 
@@ -140,4 +161,4 @@ $env:PILOT_PACK = "C:\private\dellivery_pack_v1.zip"
 
 ### Remaining work
 
-Verify real provider responses and hosting credentials separately. Confirm the sandbox's amendment and cutoff rules before enabling those options. Add the customer and operations interfaces, manual release controls, production monitoring and cost telemetry. Actual delivery and RTO comparisons require downstream events and a manual holdout.
+Verify real provider responses and hosting credentials separately. Confirm the sandbox's amendment and cutoff rules before enabling those options. Add production monitoring and cost telemetry. Operator replies currently use fixed templates. Editable copy, guided manual proposals and streaming updates remain follow-up work. Actual delivery and RTO comparisons require downstream events and a manual holdout.

@@ -17,6 +17,8 @@ from sqlalchemy import text
 
 from .chat import timers, turn
 from .db import Vault, connect
+from .demo import expire
+from .desk import mount_desk
 from .outbox import Dispatcher
 from .tms import TMS, Rejected, Unavailable
 from .workflow import Conflict, poll_page, start
@@ -46,6 +48,7 @@ def create_app(*, db=None, vault=None, http=None, enabled=None):
         polled = False
         try:
             async with asyncio.timeout(25):
+                await expire(db)
                 await timers(db, vault, http)
                 for _ in range(10):
                     if not await worker.run():
@@ -98,6 +101,11 @@ def create_app(*, db=None, vault=None, http=None, enabled=None):
             logging.getLogger("ndr").error("request_failed type=%s", type(exc).__name__)
             response = JSONResponse({"detail": "Service unavailable"}, 503)
         response.headers["Cache-Control"] = "no-store"
+        response.headers["Content-Security-Policy"] = (
+            "default-src 'self'; style-src 'self' 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'"
+        )
+        response.headers["Referrer-Policy"] = "no-referrer"
+        response.headers["X-Content-Type-Options"] = "nosniff"
         return response
 
     @app.exception_handler(RequestValidationError)
@@ -151,4 +159,5 @@ def create_app(*, db=None, vault=None, http=None, enabled=None):
         async def reply(id: str, data: Turn):
             return await turn(db, vault, http, id, data.text)
 
+    mount_desk(app, lambda: (db, vault, http))
     return app

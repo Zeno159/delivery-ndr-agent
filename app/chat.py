@@ -7,10 +7,10 @@ from sqlalchemy import or_, select
 from . import workflow
 from .agent import SWITCH, YES, Plan, interpret, is_stop
 from .copybook import language, normal, say
-from .db import Case, record
+from .db import Case, Message, record
 from .extract import classify, mask
 from .outbox import Dispatcher
-from .policy import BUSINESS, allows, locale, paused, policy, save, schedule
+from .policy import BUSINESS, allows, locale, paused_for, policy, save, schedule
 from .tms import TMS, Rejected, Unavailable
 from .workflow import IST, Conflict, blocked, enqueue, locked, validate
 
@@ -29,7 +29,12 @@ async def confirm(db, vault, http, snapshot):
     except Conflict:
         async with db.begin() as s:
             c, ship = await locked(s, snapshot.id)
-            if c.turn_no != snapshot.turn_no or await blocked(s, ship) or c.owner or paused():
+            if (
+                c.turn_no != snapshot.turn_no
+                or await blocked(s, ship)
+                or c.owner
+                or await paused_for(s, ship)
+            ):
                 return SILENT
             c.state = "review"
             record(s, c, "revalidate_failed")
@@ -42,7 +47,7 @@ async def confirm(db, vault, http, snapshot):
         if (
             c.turn_no != snapshot.turn_no
             or c.owner
-            or paused()
+            or await paused_for(s, ship)
             or await blocked(s, ship)
             or c.event != ship.current_event
         ):
@@ -71,7 +76,7 @@ async def check_address(tms, plan):
     return plan
 
 
-async def turn(db, vault, http, cid, value):
+async def turn(db, vault, http, cid, value, *, stamp=None, client_id=None):
     if is_stop(value):
         key = await enqueue(db, vault, cid, stop=True)
         if key:
@@ -81,13 +86,19 @@ async def turn(db, vault, http, cid, value):
     affirm = v in YES and not value.strip().endswith("?")
     async with db.begin() as s:
         c, ship = await locked(s, cid)
+        if client_id and await s.scalar(
+            select(Message.id).where(Message.case == cid, Message.client_id == client_id)
+        ):
+            return SILENT
+        if stamp is not None and stamp != (c.turn_no, c.revision, c.state, c.owner, c.reminded):
+            raise Conflict()
         if await blocked(s, ship) or c.state == "suppressed":
             if v == "start":
                 record(s, c, "reconsent_requested")
             return SILENT
         c.turn_no += 1
         c.deadline = c.reminder = None
-        save(s, vault, c, "customer", value)
+        save(s, vault, c, "customer", value, client_id=client_id)
         record(s, c, "inbound")
         if (
             c.owner
@@ -95,7 +106,7 @@ async def turn(db, vault, http, cid, value):
             or ship.current_event != c.event
         ):
             return SILENT
-        if paused():
+        if await paused_for(s, ship):
             c.state = "review"
             record(s, c, "paused_for_ops")
             return SILENT
@@ -145,7 +156,11 @@ async def turn(db, vault, http, cid, value):
     else:
         plan = interpret(value, workflow.today(), prior, menu=c.question == "menu", waiting=waiting)
         if plan.code == "unknown":
-            plan = await classify(value, c.language, workflow.today(), memory.get("recent", []))
+            plan = (
+                Plan("menu")
+                if ship.tenant.startswith("demo:")
+                else await classify(value, c.language, workflow.today(), memory.get("recent", []))
+            )
         if plan.code in ("no", "yes"):
             plan = Plan("menu")
     client = TMS(db, vault, http, ship.tenant)
@@ -157,7 +172,7 @@ async def turn(db, vault, http, cid, value):
             or current.revision != c.revision
             or current.state != c.state
             or current.owner
-            or paused()
+            or await paused_for(s, ship)
             or ship.current_event != current.event
             or await blocked(s, ship)
         ):
@@ -246,7 +261,7 @@ async def timers(db, vault, http, now=None):
                 c.deadline = c.reminder = None
                 record(s, c, "silence_handoff")
                 continue
-            if paused() or c.reminded or not c.reminder or c.reminder > now:
+            if await paused_for(s, ship) or c.reminded or not c.reminder or c.reminder > now:
                 continue
         try:
             state = await TMS(db, vault, http, ship.tenant).shipment(ship.awb)
@@ -258,7 +273,7 @@ async def timers(db, vault, http, now=None):
                 current.turn_no != c.turn_no
                 or current.reminded
                 or current.owner
-                or paused()
+                or await paused_for(s, ship)
                 or not current.reminder
                 or current.reminder > now
                 or current.event != ship.current_event

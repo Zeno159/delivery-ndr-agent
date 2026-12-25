@@ -19,7 +19,7 @@ Prioritize rescheduling. Of 2,000 reports, 1,027 concern unreachable customers o
 | Cash unavailable | Offer a switch to prepaid. The TMS sends the link. Never infer payment from a mode change. |
 | Refusal or disputed order | Respect the decision. Confirm the return before recording RTO. Close abusive chats politely without changing the shipment. |
 
-Use one WhatsApp-style web chat per shipment in English, Hinglish, Hindi or Tamil. For the 613 reports without a language preference, open in simple English with language controls. Preserve the pending action across language changes. Operators can filter the live queue, inspect the shipment timeline and take over. They can edit approved replies subject to safety checks. Shipment changes use the same validation as the bot. Only an explicit release restores automation.
+Use one WhatsApp-style web chat per shipment in English, Hinglish, Hindi or Tamil. For the 613 reports without a language preference, open in simple English with language controls. Preserve the pending action across language changes. Operators can filter the live queue, inspect the shipment timeline and take over. The prototype limits operators to approved replies. Shipment changes use the same validation as the bot. Only an explicit release restores automation.
 
 **Example.** A customer corrects “tomorrow evening” to “tomorrow morning.” Discard the evening proposal. Confirm the exact date and morning slot. If the TMS accepts it but the response disappears, the courier should still see just one morning booking.
 
