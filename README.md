@@ -2,7 +2,7 @@
 
 A React, FastAPI and PostgreSQL application for handling failed deliveries. Each customer sees the proposed change in their language and confirms it before the transport management system (TMS) is updated. A durable outbox checks for an existing effect after timeouts and restarts.
 
-**Phase 5D · 25 December 2026.** The sandbox connection, customer chat, operator desk, feedback and evaluator routes are ready for local review. Public deployment is pending. See [the discovery note](docs/discovery.md) for pilot targets, risks and scope.
+**Phase 5E · 26 December 2026.** The sandbox connection, customer chat, operator desk, feedback and evaluator routes are ready for local review. Public deployment is pending. See [the discovery note](docs/discovery.md) for pilot targets, risks and scope.
 
 ## Replay evidence
 
@@ -87,10 +87,10 @@ npm.cmd --prefix web run build
 3. The setup command saves a new tenant key in .env if missing, generates a missing operator token and prints one synthetic AWB. Each run without --check requests **another shipment**. If creation times out, check the open reports on that tenant before repeating. If the app was running when .env changed, restart it.
 4. Verify [/health/ready](http://127.0.0.1:8000/health/ready). Open [the desk](http://127.0.0.1:8000/) → **Sandbox sign-in**. Paste only the value of OPS_ACCESS_TOKEN → **Sign in**. Paste the printed AWB into **Sandbox AWB** → **Open shipment**. The DL- numbers are isolated practice records. New reports in the feed wait for an eligibility check and explicit opening.
 5. Choose **Customer chat**. Select a proposed morning slot, send **afternoon** and read back the corrected date and slot. Confirm once. In **Queue**, compare **Timeline** (what the app did) with **Delivery** (the courier's current status and events). A pending write can still be reconciled. Do not submit another booking to force it through.
-6. In another PowerShell window at the project root run the first command below, replacing PRINTED_AWB. Expect REATTEMPT_SCHEDULED, one reattempt event and an afternoon slot after acceptance. The second command runs only isolated practice cases in a fresh browser.
+6. In another PowerShell window at the project root run the first command below, then paste the actual shipment number at the AWB prompt. Expect REATTEMPT_SCHEDULED, one reattempt event and an afternoon slot after acceptance. The second command runs only isolated practice cases in a fresh browser.
 
 ```powershell
-& .\.venv\Scripts\python.exe -m app.sandbox --check "PRINTED_AWB"
+& .\.venv\Scripts\python.exe -m app.sandbox --check
 npm.cmd --prefix web run smoke
 ```
 
@@ -165,6 +165,37 @@ ORDER BY t.id DESC LIMIT 25;
 - Fault tests cover dropped responses for all five actions, duplicate confirmations, overlapping workers, STOP, stale data, rate limits, transient failures and inaccessible hooks. The five sandbox mutation shapes were also inspected directly on synthetic fixtures.
 - The system depends on stable upstream keys and truthful reads. A stale read can still require the server's idempotency protection. An unresolved state must stay pending or go to review. Handled reads can repeat. The tests establish the observed effect counts for these scenarios.
 
+## Verify the providers independently on Windows
+
+Use invented data and keys for projects with an appropriate quota and billing setting. Use the repository root .env, never web/.env. The application already includes the Groq and Google Gen AI clients. Populate GROQ_API_KEY and GEMINI_API_KEY privately. Set MODEL_ENABLED=true and ALLOW_GEMINI_MASKED=true for this synthetic check. Leave FEEDBACK_BATCH_LLM=false so feedback makes no provider calls. Use the model IDs in .env.example or leave the model settings absent to use defaults.
+
+```powershell
+$python = ".\.venv\Scripts\python.exe"
+& $python -m app.diagnose db
+& $python -m app.diagnose models
+```
+
+The DB command measures initial connection time separately from ten simple queries on the same connection. This estimates the cost of each database round trip without scanning any shipment records. A high warm median warrants comparing backend and database regions before adding more indexes. Polling now imports a page in batches under one lock. The database and schema stay unchanged.
+
+The models command makes up to three direct inference calls, one per configured route, using only “I prefer cashless delivery”. No shipment, database or chat history is involved. It bypasses routing to check each provider independently. Target groq, groq-large or gemini instead of models to check a single route. Each attempt has a four-second runtime budget.
+
+| Result | Interpretation |
+| --- | --- |
+| PASS | The provider returned a valid extraction with the expected prepaid intent. This is one example only. |
+| MISMATCH | The schema passed but the extracted meaning differed. |
+| SKIPPED | Check the flags and keys. |
+| FAIL | Check the safe diagnostic, model availability, network or quota. A timeout may include SDK startup. |
+
+Restart FastAPI after editing .env. For an end-to-end test run `python -m app.sandbox --reason CUSTOMER_NOT_REACHABLE` once in your activated virtual environment. Sign into the sandbox desk, open the new AWB and choose **Customer chat**. Send **I prefer cashless delivery**. Under **Queue → Conversation**, check the route next to the reply. **Groq small** is the primary route. Ambiguity can escalate to **Groq large**. Unavailability can send the masked message to **Gemini**. A chain ending in **Menu fallback** means no usable extraction was accepted. **Rules** means the app used local logic.
+
+For a control test, type **prepaid**. This produces a deterministic proposal for confirmation. Leave it unconfirmed to avoid a write. The app renders reviewed wording on all paths. New greetings introduce Tara on a separate line. Stored messages remain unchanged. Practice shipments never call providers. Return MODEL_ENABLED and ALLOW_GEMINI_MASKED to false and restart to disable external extraction.
+
+### Compare database regions without losing the original test
+
+Keep the existing project for the verified AWB. A fresh Supabase project creates an empty database. Copy the new session pooler URL on port 5432, including the project-specific username, hostname, encoded password and TLS setting. Use the postgresql+psycopg scheme. Back up the original connection settings privately. To measure a new project without moving the app, run `& $python -m app.diagnose db-compare` and paste the full alternate connection URL at the hidden prompt. It accepts the postgresql or postgresql+psycopg scheme and does not edit .env or write to the new project.
+
+For a clean isolated test after comparing, stop the app and workers. Change DATABASE_URL and clear any old MIGRATION_DATABASE_URL or set it to the new project's migration URL. Leave TEST_DATABASE_URL pointing to local ndr_test. Preserve CREDENTIAL_KEY. Clear POLL_TMS_KEY for a new isolated sandbox tenant. Run Alembic upgrade head and the sandbox helper, then restart. Do not reuse an existing tenant against an empty outbox. Preserving existing history requires a separate data migration and reconciliation before the new worker starts.
+
 ## Conversation and model configuration
 
 - Start with an English, Hinglish, Hindi or Tamil preference. A customer can type a language name to pin their choice. A date and slot can arrive separately. An unsupported change after acceptance goes to desk review. A verified brand can allow at most two amendments on supported actions while the same NDR remains open.
@@ -198,4 +229,4 @@ $env:PILOT_PACK = "C:\private\dellivery_pack_v1.zip"
 
 ### Remaining work
 
-Verify real provider responses and hosting credentials separately. Confirm the sandbox's amendment and cutoff rules before enabling those options. Add production monitoring and cost telemetry. Operator replies currently use fixed templates. Editable copy, guided manual proposals and streaming updates remain follow-up work. Actual delivery and RTO comparisons require downstream events and a manual holdout.
+Check live provider responses with the local diagnostics and verify hosting credentials separately. Confirm the sandbox's amendment and cutoff rules before enabling those options. Add production monitoring and cost telemetry. Operator replies currently use fixed templates. Editable copy, guided manual proposals and streaming updates remain follow-up work. Actual delivery and RTO comparisons require downstream events and a manual holdout.

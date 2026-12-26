@@ -31,7 +31,7 @@ export type Detail = Row & {
   deadline: string | null;
   question: string;
   templates: Record<string, string>;
-  messages: { at: string; role: string; text: string }[];
+  messages: { at: string; role: string; text: string; route: string }[];
   events: {
     at: string;
     step: string;

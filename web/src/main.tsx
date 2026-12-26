@@ -538,6 +538,20 @@ function age(now: string, then: string) {
 }
 
 type Props = { c: Detail; d: Desk; act: Act; disabled: boolean };
+function routeLabel(route: string) {
+  const labels: Record<string, string> = {
+    small: "Groq small",
+    large: "Groq large",
+    gemini: "Gemini",
+    local: "Rules",
+    sample: "Sample",
+    fallback: "Menu fallback",
+  };
+  return route
+    .split("+")
+    .map((code) => labels[code] || "Rules")
+    .join(" → ");
+}
 function Thread({
   c,
   customer = false,
@@ -573,6 +587,9 @@ function Thread({
                       ? "Dellivery"
                       : "Rescue agent"}{" "}
                 · {time(m.at)} {own && <CheckCheck />}
+                {!customer && m.role === "agent" && (
+                  <span> · {routeLabel(m.route)}</span>
+                )}
               </span>
               <div>{m.text}</div>
             </div>

@@ -308,3 +308,36 @@ async def test_browser_status_pages(lab):
     missing = await api.get("/missing", headers=browser)
     assert missing.status_code == 404 and "Page not found" in missing.text
     assert (await api.get("/api/missing", headers=browser)).json()["detail"]
+
+
+async def test_operator_route_and_synthetic_masked_model_turn(lab, monkeypatch):
+    import json
+
+    monkeypatch.setenv("OPS_ACCESS_TOKEN", "k" * 40)
+    monkeypatch.setenv("POLL_TMS_KEY", "synthetic-test-secret")
+    monkeypatch.setenv("MODEL_ENABLED", "true")
+    monkeypatch.setenv("GROQ_API_KEY", "test")
+    monkeypatch.setattr(extract, "cooldown", {})
+    invoked = []
+
+    async def synthetic(provider, payload):
+        assert json.loads(payload)["latest"] == "i prefer cashless delivery"
+        invoked.append(provider)
+        return extract.Extraction(
+            language="en", intent="prepaid", ambiguous=False, slot=None, offset=None
+        )
+
+    monkeypatch.setattr(extract, "call", synthetic)
+    api = lab.api
+    await open_desk(api, "k" * 40)
+    opened = await api.post(API + "/open", json={"awb": "TEST001"})
+    path = API + "/cases/" + opened.json()["id"]
+    assert (await edit(api, path, "I prefer cashless delivery")).is_success
+    detail = (await api.get(path)).json()
+    assert detail["messages"][0]["text"].startswith("Hi, I’m Tara")
+    assert "\n\nWe missed you" in detail["messages"][0]["text"]
+    assert detail["messages"][-1]["route"] == "small"
+    assert detail["question"] == "COD_NOT_READY"
+    assert (await edit(api, path, "prepaid")).is_success
+    assert (await api.get(path)).json()["messages"][-1]["route"] == "local"
+    assert invoked == ["small"] and not lab.remote.effects

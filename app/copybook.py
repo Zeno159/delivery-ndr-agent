@@ -6,10 +6,10 @@ import unicodedata
 LANGS = ("en", "hinglish", "hi", "ta")
 COPY = {
     "intro": (
-        "Hi, I’m Dellivery’s automated delivery assistant. You can change the language above.",
-        "Namaste, main Dellivery ka automated delivery assistant hoon. Aap upar language badal sakte hain.",
-        "नमस्ते, मैं Dellivery का स्वचालित डिलीवरी सहायक हूँ। आप ऊपर भाषा बदल सकते हैं।",
-        "வணக்கம், நான் Dellivery தானியங்கி விநியோக உதவியாளர். மேலே மொழியை மாற்றலாம்.",
+        "Hi, I’m Tara, Dellivery’s automated delivery assistant. You can change the language above.",
+        "Namaste, main Tara hoon, Dellivery ki automated delivery assistant. Aap upar language badal sakte hain.",
+        "नमस्ते, मैं तारा हूँ, Dellivery की स्वचालित डिलीवरी सहायक। आप ऊपर भाषा बदल सकते हैं।",
+        "வணக்கம், நான் தாரா, Dellivery-யின் தானியங்கி விநியோக உதவியாளர். மேலே மொழியை மாற்றலாம்.",
     ),
     "handoff": (
         "I’ve asked our support team to join this chat. You can leave a message while you wait.",

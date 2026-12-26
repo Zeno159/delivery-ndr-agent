@@ -62,9 +62,7 @@ def save(s, vault, c, role, text, route="local", client_id=None):
 
 
 def greeting(c):
-    text = say(c.language, c.reason)
+    intro = say(c.language, "intro")
     if policy(c.brand).get("tone") == "formal":
-        text = {"en": "Hello. ", "hi": "नमस्ते। ", "hinglish": "Namaste. ", "ta": "வணக்கம். "}[
-            c.language
-        ] + text
-    return say(c.language, "intro") + " " + text
+        intro = intro.replace("Hi, I’m", "Hello, I am").replace("Namaste, main", "Namaskar, main")
+    return intro + "\n\n" + say(c.language, c.reason)

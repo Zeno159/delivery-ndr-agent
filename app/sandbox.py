@@ -11,8 +11,9 @@ import httpx
 from dotenv import dotenv_values, set_key
 
 from .db import Vault, connect, uid
+from .demo import SAMPLES
 from .outbox import EVENTS
-from .tms import BASE, TMS, Unavailable
+from .tms import BASE, TMS, Rejected, Unavailable
 from .workflow import REASONS
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -22,7 +23,37 @@ class SetupError(Exception):
     pass
 
 
+def shipment_number(value):
+    if value is None:
+        return None
+    if value == "":
+        value = input("Paste the shipment AWB shown in the sandbox queue and press Enter: ")
+    value = value.strip()
+    if not re.fullmatch(r"[A-Za-z0-9_-]{1,80}", value) or value.upper() in {
+        "AWB",
+        "YOUR_AWB",
+        "PRINTED_AWB",
+        "AWB_HERE",
+        "YOUR_AWB_HERE",
+    }:
+        raise SetupError("Use the actual shipment number from the sandbox queue. No request sent.")
+    if value.upper() in {f"DL-{row[0]}" for row in SAMPLES}:
+        raise SetupError("That is a practice number. Use the AWB from the sandbox queue.")
+    return value
+
+
+def rejection(status):
+    hint = {
+        401: "Check the dedicated POLL_TMS_KEY in the root .env.",
+        403: "Verify that this AWB belongs to your sandbox tenant.",
+        404: "Shipment not found. Copy the AWB from the same sandbox tenant.",
+        422: "Check the shipment number or synthetic NDR parameters.",
+    }.get(status, "Check the sandbox queue before repeating any action.")
+    return f"TMS rejected the request (HTTP {status}). {hint}"
+
+
 async def run(args):
+    args.check = shipment_number(args.check)
     path = ROOT / ".env"
     if not path.is_file():
         raise SetupError("Initialize .env with python -m app.init_env first.")
@@ -83,12 +114,18 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--reason", choices=sorted(REASONS), default="CUSTOMER_NOT_REACHABLE")
     parser.add_argument("--language", choices=["en", "hi", "hinglish", "ta"], default="en")
-    parser.add_argument("--check", help="Read one AWB without creating a shipment")
+    parser.add_argument(
+        "--check", nargs="?", const="", help="Read one AWB without creating a shipment"
+    )
     args = parser.parse_args()
     if sys.platform == "win32":
         asyncio.set_event_loop_policy(asyncio.WindowsSelectorEventLoopPolicy())
     try:
         asyncio.run(run(args))
+    except Rejected as e:
+        sys.exit(rejection(e.status))
+    except (EOFError, KeyboardInterrupt):
+        sys.exit("Cancelled.")
     except SetupError as e:
         sys.exit(str(e))
     except Unavailable as e:
