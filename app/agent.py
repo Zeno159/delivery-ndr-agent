@@ -51,7 +51,7 @@ CHOICES = {"1": "slot", "2": "address", "3": "prepaid", "4": "return", "5": "hum
 SLOTS = {
     "morning": r"\bmornings?\b|\bsuba[h]?\b|सुबह|காலை",
     "afternoon": r"\bafternoon\b|\bdop[ae]h?[ae]r\b|दोपहर|மதிய",
-    "evening": r"\bevening\b|\bsha+mm?\b|शाम|மாலை",
+    "evening": r"\b(?:evening|evevning|evning|evenign)\b|\bsha+mm?\b|शाम|மாலை",
 }
 DAYS = (
     r"day after tomorrow|\bpars[oa]n?\b|परसों|परसो|நாளை\s*மறுநாள்|மறுநாள்",
@@ -91,8 +91,14 @@ def extract_day(v, now):
     for i, name in enumerate(
         ("monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday")
     ):
-        if re.search(r"\b" + name + r"\b", v):
-            found.append(now + timedelta(days=(i - now.weekday()) % 7))
+        match = re.search(
+            r"\b" + name + r"\b(?:,?\s+(\d{1,2})(?:st|nd|rd|th)?\b(?![: -]?\s*(?:am|pm)\b))?", v
+        )
+        if match:
+            day = now + timedelta(days=(i - now.weekday()) % 7)
+            if match[1] and int(match[1]) != day.day:
+                raise ValueError("Weekday and day of month disagree")
+            found.append(day)
     if len(set(found)) > 1:
         raise ValueError()
     return found[0] if found else None

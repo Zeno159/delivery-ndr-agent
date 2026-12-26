@@ -341,3 +341,93 @@ async def test_operator_route_and_synthetic_masked_model_turn(lab, monkeypatch):
     assert (await edit(api, path, "prepaid")).is_success
     assert (await api.get(path)).json()["messages"][-1]["route"] == "local"
     assert invoked == ["small"] and not lab.remote.effects
+
+
+@pytest.mark.parametrize("when", ["during", "after", "uncertain", "stop"])
+async def test_delayed_receipt_address_handoff(lab, monkeypatch, when, capsys):
+    from datetime import date
+
+    from sqlalchemy import text
+
+    from app import workflow
+    from app.trace import inspect
+
+    monkeypatch.setenv("OPS_ACCESS_TOKEN", "k" * 40)
+    monkeypatch.setenv("POLL_TMS_KEY", "synthetic-test-secret")
+    monkeypatch.setattr(workflow, "today", lambda: date(2026, 12, 26))
+    lab.remote.row["reason_code"] = "CUSTOMER_REFUSED"
+    lab.remote.row["customer"]["preferred_language"] = "hi"
+    api = lab.api
+    await open_desk(api, "k" * 40)
+    opened = await api.post(API + "/open", json={"awb": "TEST001"})
+    path = API + "/cases/" + opened.json()["id"]
+    assert (await edit(api, path, "English")).is_success
+    assert (await edit(api, path, "yes please deliver on monday 28 evevning")).is_success
+    detail = (await api.get(path)).json()
+    assert "2026-12-28, evening" in detail["messages"][-1]["text"]
+    assert detail["state"] == "awaiting" and not lab.remote.effects
+    lab.remote.mode = "fail"
+    assert (await edit(api, path, "yes")).is_success
+    assert (await api.get(path)).json()["state"] == "pending"
+    if when == "during":
+        assert (await edit(api, path, "can I also change the address")).is_success
+    lab.remote.mode = "ok"
+    if when == "stop":
+        assert (await edit(api, path, "STOP")).is_success
+    if when == "uncertain":
+        lab.remote.ship["timeline"].append({"event": "OTHER"})
+    async with lab.db.begin() as s:
+        await s.execute(text("UPDATE outbox SET due = now()"))
+    await lab.worker.run()
+    assert await lab.worker.run() is None
+    detail = (await api.get(path)).json()
+    replies = [r["text"] for r in detail["messages"] if r["role"] == "agent"]
+    if when == "stop":
+        assert detail["blocked"] and "checking" in replies[-1]
+        return
+    if when == "uncertain":
+        assert "couldn’t verify" in replies[-1] and not lab.remote.effects
+    else:
+        assert sum("scheduled for 2026-12-28, evening" in r for r in replies) == 1
+        assert len(lab.remote.effects) == 1
+    if when != "during":
+        assert (await edit(api, path, "can I also change the address")).is_success
+    detail = (await api.get(path)).json()
+    assert detail["state"] == "review" and detail["question"] == "address_review"
+    assert any("address hasn’t been changed" in m["text"] for m in detail["messages"])
+    assert (await edit(api, path, action="claim")).is_success
+    assert (await edit(api, path, action="send", template="ADDRESS_ISSUE")).is_success
+    assert (await edit(api, path, action="release")).status_code == 409
+    assert not lab.remote.ship["address"]
+    await inspect(lab.db, lab.tms.tenant, "TEST001")
+    out = capsys.readouterr().out
+    assert "address_review_requested" in out and "write revision" in out
+    assert "TEST001" not in out and "evevning" not in out
+    await inspect(lab.db, "other-tenant", "TEST001")
+    assert "No local case" in capsys.readouterr().out
+
+
+async def test_browser_early_ack_then_background_receipt(lab, monkeypatch):
+    from fastapi import BackgroundTasks
+
+    pending = []
+    monkeypatch.setenv("POLL_TMS_KEY", "synthetic-test-secret")
+    monkeypatch.setenv("OPS_ACCESS_TOKEN", "k" * 40)
+    monkeypatch.setattr(
+        BackgroundTasks, "add_task", lambda self, fn, key: pending.append((fn, key))
+    )
+    api = lab.api
+    await open_desk(api, "k" * 40)
+    path = API + "/cases/" + (await api.post(API + "/open", json={"awb": "TEST001"})).json()["id"]
+    assert (await edit(api, path, "tomorrow evening")).is_success
+    assert (await edit(api, path, "yes", acknowledge_early=True)).is_success
+    detail = (await api.get(path)).json()
+    assert detail["state"] == "pending" and "checking" in detail["messages"][-1]["text"]
+    assert not lab.remote.effects and len(pending) == 1
+    fn, key = pending[0]
+    # A scheduled worker can win the lease before the HTTP wake.
+    assert await lab.worker.run() == "confirmed"
+    assert await fn(key) == "confirmed"
+    detail = (await api.get(path)).json()
+    assert detail["state"] == "confirmed" and len(lab.remote.effects) == 1
+    assert sum("scheduled for" in m["text"] for m in detail["messages"]) == 1

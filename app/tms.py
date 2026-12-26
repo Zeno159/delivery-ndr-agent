@@ -8,7 +8,7 @@ from email.utils import parsedate_to_datetime
 from urllib.parse import quote
 
 import httpx
-from sqlalchemy import delete, func, select
+from sqlalchemy import delete, func, or_, select, update
 from sqlalchemy.dialects.postgresql import insert
 
 from .db import Reservation, Tenant, canonical
@@ -18,8 +18,9 @@ ACTIONS = {"reattempt", "address", "payment-mode", "rto", "opt-out"}
 
 
 class Unavailable(Exception):
-    def __init__(self, delay=1):
+    def __init__(self, delay=1, reason="invalid or unavailable response"):
         self.delay = delay
+        self.reason = reason
         super().__init__("TMS unavailable")
 
 
@@ -62,43 +63,57 @@ class TMS:
             row = await s.get(Tenant, self.tenant, with_for_update=True)
             now = await s.scalar(select(func.clock_timestamp()))
             if row.cooldown and row.cooldown > now:
-                raise Unavailable(math.ceil((row.cooldown - now).total_seconds()))
+                raise Unavailable(math.ceil((row.cooldown - now).total_seconds()), "quota cooldown")
             if row.probe_after:
                 if row.probe_after > now:
-                    raise Unavailable(math.ceil((row.probe_after - now).total_seconds()))
+                    raise Unavailable(
+                        math.ceil((row.probe_after - now).total_seconds()), "circuit open"
+                    )
                 # Claim a single half-open probe. Expiry also recovers a crashed probe.
                 row.probe_after = now + timedelta(seconds=30)
-            await s.execute(
-                delete(Reservation).where(
-                    Reservation.tenant == self.tenant, Reservation.at <= now - timedelta(seconds=60)
-                )
+            # PostgreSQL data-modifying CTEs share a statement snapshot. Filter
+            # stale rows explicitly while pruning them in the same round trip.
+            cutoff = now - timedelta(seconds=60)
+            prune = (
+                delete(Reservation)
+                .where(Reservation.tenant == self.tenant, Reservation.at <= cutoff)
+                .cte("prune")
             )
             recent = (
-                await s.scalars(
-                    select(Reservation)
-                    .where(Reservation.tenant == self.tenant)
+                await s.execute(
+                    select(Reservation.at, Reservation.scan)
+                    .where(Reservation.tenant == self.tenant, Reservation.at > cutoff)
+                    .add_cte(prune)
                     .order_by(Reservation.at)
                 )
             ).all()
             scans = [r for r in recent if r.scan]
             if len(recent) >= 30 or (scan and len(scans) >= 10):
                 oldest = recent[0] if len(recent) >= 30 else scans[0]
-                raise Unavailable(max(1, math.ceil(60 - (now - oldest.at).total_seconds())))
+                raise Unavailable(
+                    max(1, math.ceil(60 - (now - oldest.at).total_seconds())), "local rate limit"
+                )
             s.add(Reservation(tenant=self.tenant, at=now, scan=scan))
             return self.vault.open(row.credential)
 
     async def health(self, healthy):
         async with self.db.begin() as s:
-            row = await s.get(Tenant, self.tenant, with_for_update=True)
             if healthy:
-                row.transient_errors = 0
-                row.probe_after = None
-            else:
-                row.transient_errors += 1
-                if row.transient_errors >= 5:
-                    row.probe_after = await s.scalar(select(func.clock_timestamp())) + timedelta(
-                        seconds=30
+                await s.execute(
+                    update(Tenant)
+                    .where(
+                        Tenant.id == self.tenant,
+                        or_(Tenant.transient_errors != 0, Tenant.probe_after.is_not(None)),
                     )
+                    .values(transient_errors=0, probe_after=None)
+                )
+                return
+            row = await s.get(Tenant, self.tenant, with_for_update=True)
+            row.transient_errors += 1
+            if row.transient_errors >= 5:
+                row.probe_after = await s.scalar(select(func.clock_timestamp())) + timedelta(
+                    seconds=30
+                )
 
     async def request(self, path, *, params=None, scan=False, key=None, body=None, reserved=None):
         if self.tenant.startswith("demo:"):
@@ -122,7 +137,7 @@ class TMS:
                 )
         except (httpx.TransportError, TimeoutError):
             await self.health(False)
-            raise Unavailable() from None
+            raise Unavailable(reason="network error or timeout") from None
         status = response.status_code
         if status == 429:
             wait = retry_after(response.headers.get("Retry-After"))
@@ -130,10 +145,10 @@ class TMS:
                 t = await s.get(Tenant, self.tenant, with_for_update=True)
                 until = await s.scalar(select(func.clock_timestamp())) + timedelta(seconds=wait)
                 t.cooldown = max(t.cooldown or until, until)
-            raise Unavailable(wait)
+            raise Unavailable(wait, "HTTP 429")
         if status >= 500 or status in (408, 409, 425) or 300 <= status < 400:
             await self.health(False)
-            raise Unavailable()
+            raise Unavailable(reason=f"HTTP {status}")
         await self.health(True)
         if status >= 400:
             raise Rejected(status)

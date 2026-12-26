@@ -5,8 +5,9 @@ from datetime import timedelta
 
 from sqlalchemy import func, or_, select
 
+from .copybook import say
 from .db import Case, Shipment, Write, record, uid
-from .policy import allows, paused_for
+from .policy import allows, paused_for, save
 from .tms import TMS, Rejected, Unavailable
 from .workflow import Conflict, blocked, locked, validate
 
@@ -79,21 +80,28 @@ class Dispatcher:
 
     async def claim(self, key):
         async with self.db.begin() as s:
-            now = await s.scalar(select(func.clock_timestamp()))
-            q = select(Write).where(
-                Write.state.in_(ACTIVE),
-                Write.due <= now,
-                or_(Write.lease.is_(None), Write.expires <= now),
+            q = (
+                select(Write, Case, Shipment, func.clock_timestamp())
+                .join(Case, Case.id == Write.case)
+                .join(Shipment, Shipment.id == Case.shipment)
+                .where(
+                    Write.state.in_(ACTIVE),
+                    Write.due <= func.statement_timestamp(),
+                    or_(Write.lease.is_(None), Write.expires <= func.statement_timestamp()),
+                )
             )
             if key:
                 q = q.where(Write.key == key)
-            w = await s.scalar(q.order_by(Write.due).limit(1).with_for_update(skip_locked=True))
-            if not w:
+            row = (
+                await s.execute(
+                    q.order_by(Write.due).limit(1).with_for_update(of=Write, skip_locked=True)
+                )
+            ).one_or_none()
+            if not row:
                 return None
+            w, c, ship, now = row
             w.lease = uid()
             w.expires = now + timedelta(seconds=90)
-            c = await s.get(Case, w.case)
-            ship = await s.get(Shipment, c.shipment)
             record(s, c, "claimed", w)
             return w, ship, c.event
 
@@ -144,6 +152,32 @@ class Dispatcher:
                             case.amendments += 1
                         case.committed = case.proposal
             record(s, case, reason, row)
+            # Commit the delayed in-chat receipt in the same transaction as its terminal
+            # write. A replay cannot claim a terminal row or post a second receipt.
+            if (
+                current
+                and state not in ACTIVE
+                and row.action != "opt-out"
+                and case.question in ("write_pending", "address_review")
+                and not case.owner
+                and ship.current_event == case.event
+                and not await blocked(s, ship)
+                and not await paused_for(s, ship)
+            ):
+                followup = case.question == "address_review"
+                code = "ok_" + row.action if state == "confirmed" else "write_review"
+                reply = say(case.language, code, self.vault.open(row.body))
+                if followup:
+                    case.state = "review"
+                elif state == "confirmed":
+                    case.question = "more"
+                    reply += " " + say(case.language, "more")
+                else:
+                    case.question = "write_review"
+                    case.state = "review"
+                case.turn_no += 1
+                save(s, self.vault, case, "agent", reply)
+                record(s, case, "delayed_" + code, row)
             return state
 
     async def run(self, key=None):

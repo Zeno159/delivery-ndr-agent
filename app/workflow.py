@@ -7,6 +7,7 @@ from zoneinfo import ZoneInfo
 from sqlalchemy import select, tuple_
 from sqlalchemy.dialects.postgresql import insert
 
+from .copybook import say
 from .db import Case, Shipment, Suppression, Tenant, Write, record
 from .policy import allows, greeting, locale, paused_for, save, schedule
 from .tms import Unavailable
@@ -264,7 +265,9 @@ async def propose(db, vault, cid, action, body, expected_revision):
         return c.revision
 
 
-async def enqueue(db, vault, cid, revision=None, *, stop=False, expected_turn=None):
+async def enqueue(
+    db, vault, cid, revision=None, *, stop=False, expected_turn=None, acknowledge=False
+):
     async with db.begin() as s:
         c, ship = await locked(s, cid)
         if expected_turn is not None and c.turn_no != expected_turn:
@@ -322,4 +325,9 @@ async def enqueue(db, vault, cid, revision=None, *, stop=False, expected_turn=No
         key = vault.digest("write", ship.tenant, ship.awb, c.event, c.revision, action, body)
         s.add(Write(key=key, case=c.id, revision=c.revision, body=vault.seal(body), action=action))
         record(s, c, "pending_" + action)
+        if acknowledge and not stop:
+            # The pending notice and its intended write must survive or roll back together.
+            c.question = "write_pending"
+            save(s, vault, c, "agent", say(c.language, "pending"))
+            record(s, c, "reply_pending")
         return key

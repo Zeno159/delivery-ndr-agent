@@ -105,6 +105,42 @@ For another synthetic case, run `python -m app.sandbox --reason ADDRESS_ISSUE --
 - If the first message does not appear, check the readiness endpoint, build the UI before starting FastAPI, confirm DESK_DEMO=true and retry with a fresh browser session. In Edge DevTools → Network, inspect the messages POST and the case GET. Compare their total duration to Server-Timing (app processing including database and TMS waits). A slow database connection can affect both. Report timings and status codes only.
 - The API uses 200 for successful reads and actions, 201 for feedback and 202 for a restart request. /index.html redirects to / with 308. The desk rejects unexpected API redirects. Missing browser routes show an HTML 404 with a return link. API failures stay JSON. Refresh on a 409 stale version, correct invalid input on 422, and respect Retry-After on throttling or unavailability. After a timeout or 5xx, check the timeline before trying again.
 
+### When a shipment update appears stuck
+
+Use the same tenant and database as the original request. In PowerShell, paste the actual sandbox tracking number when prompted. Run these checks before retrying any action.
+
+```powershell
+$python = ".\.venv\Scripts\python.exe"
+$awb = Read-Host "Sandbox AWB"
+& $python -m app.sandbox --trace $awb
+& $python -m app.sandbox --check $awb
+& $python -m app.diagnose db
+```
+
+The trace uses a read-only database transaction. It reports IST timestamps, workflow state, operator and suppression flags, steps, model routes and write evidence for the configured tenant. It never decrypts chat text. The second command reads the TMS, consuming request quota. Keep all results private and remove sensitive details before sharing.
+
+| What you observe | How to respond |
+| --- | --- |
+| A matching TMS date and slot with one reattempt event | Leave the booking in place. If the local state still differs, inspect the timeline and reconcile the existing intent. |
+| Pending or sent without a verified receipt | Check the worker, cooldown and next attempt. Keep the original key. Avoid another confirmation or creating a replacement shipment. |
+| Review, a stale event or contradictory evidence | Take over in the queue. Verify the courier history and use an approved reply. Protected write history still prevents a bot reset. |
+| Customer asks for an address change after confirming a slot | The desk flags the request for human review. The existing booking remains protected. No automatic second write occurs. |
+
+Browser confirmations on authenticated sandbox shipments save the pending notice with the outbox entry and trigger a background dispatch. The client checks for an update while pending. Terminal results and their follow-up messages commit together, subject to ownership, pause, suppression and current-event checks. In-flight delivery updates can still take time. The evaluator hooks keep synchronous dispatch. Keep LOCAL_WORKER=true for local recovery unless another scheduler is active.
+
+A past conversation already in review stays in review after upgrading. Open **Queue → Timeline** and **Delivery** to investigate. Existing chat history is never rewritten. The customer selector offers English, Hindi and Tamil. Typed Hinglish and automatic detection remain supported.
+
+### When synthetic NDR creation times out
+
+An interrupted POST can succeed remotely. Do not immediately repeat creation. Look for the expected time and reason in the latest 20 imported reports and the live open feed. The feed can have multiple pages.
+
+```powershell
+& $python -m app.sandbox --recent
+& $python -m app.sandbox --open-page 1
+```
+
+Follow the next page number printed by the command if needed. Open the existing AWB if found. The importer can lag. For future creation attempts, save the printed request ID. Only after checking the feed, use the same --request-id, --reason, --language, tenant and encryption key for a retry. Earlier versions generated an unrecoverable random ID. A lost ID cannot be reconstructed from this command.
+
 ### Deployment
 
 - The Dockerfile builds the static UI and serves it from the same origin. Build with `docker build -t ndr-rescue .`. Configure one replica, target port 8000, HTTPS ingress and COOKIE_SECURE=true. The container runs Alembic on startup. Use /health/ready to verify the database. The application needs a reachable database URL inside the container.
@@ -189,6 +225,17 @@ The models command makes up to three direct inference calls, one per configured 
 Restart FastAPI after editing .env. For an end-to-end test run `python -m app.sandbox --reason CUSTOMER_NOT_REACHABLE` once in your activated virtual environment. Sign into the sandbox desk, open the new AWB and choose **Customer chat**. Send **I prefer cashless delivery**. Under **Queue → Conversation**, check the route next to the reply. **Groq small** is the primary route. Ambiguity can escalate to **Groq large**. Unavailability can send the masked message to **Gemini**. A chain ending in **Menu fallback** means no usable extraction was accepted. **Rules** means the app used local logic.
 
 For a control test, type **prepaid**. This produces a deterministic proposal for confirmation. Leave it unconfirmed to avoid a write. The app renders reviewed wording on all paths. New greetings introduce Tara on a separate line. Stored messages remain unchanged. Practice shipments never call providers. Return MODEL_ENABLED and ALLOW_GEMINI_MASKED to false and restart to disable external extraction.
+
+### Isolate Gemini HTTP 400
+
+With the two model flags enabled for synthetic tests, run these separately.
+
+```powershell
+& $python -m app.diagnose gemini-basic
+& $python -m app.diagnose gemini
+```
+
+The first probe uses a fixed plain-text request with the configured model and key. The second requests a structured extraction. Both can consume provider quota. A basic failure suggests checking model access, key status, restrictions and project settings before blaming the schema. If only extraction fails, investigate structured output and SDK compatibility. Diagnostics provide fixed hints without printing raw provider errors. If necessary, disable ALLOW_GEMINI_MASKED and restart to keep Groq and local rules available. Do not paste credentials in issues, chat or terminal screenshots.
 
 ### Compare database regions without losing the original test
 

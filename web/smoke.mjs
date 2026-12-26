@@ -28,6 +28,10 @@ try {
   await checkWidth();
   await click("Customer chat");
   await p.waitForSelector(".quick");
+  assert.equal(
+    await p.getByLabel("Language").locator('option[value="hinglish"]').count(),
+    0,
+  );
   await checkWidth();
   await p.setViewportSize({ width: 360, height: 740 });
   await checkWidth();

@@ -22,9 +22,43 @@ SAMPLE = "I prefer cashless delivery"
 ROUTES = {"groq": "small", "groq-large": "large", "gemini": "gemini"}
 
 
+def gemini_hint(exc):
+    # Map known provider diagnostics to fixed text. Never echo a raw error or key.
+    raw = getattr(exc, "details", None)
+    data = raw.get("error", raw) if isinstance(raw, dict) else {}
+    if not isinstance(data, dict):
+        data = {}
+    reasons = [d.get("reason") for d in (data.get("details") or []) if isinstance(d, dict)]
+    message = str(data.get("message", "") or getattr(exc, "message", "")).lower()
+    if (
+        "API_KEY_INVALID" in reasons
+        or "api key not valid" in message
+        or "api key expired" in message
+    ):
+        return "Gemini key invalid or expired. Check the active key in AI Studio and restart."
+    if (
+        any(str(reason).startswith("API_KEY_") for reason in reasons)
+        or "SERVICE_DISABLED" in reasons
+        or "blocked" in message
+    ):
+        return "Check key restrictions, project permissions and API enablement in AI Studio."
+    if any(
+        word in message
+        for word in ("schema", "anyof", "generation_config", "generationconfig", "response_mime")
+    ):
+        return "Gemini rejected the request format. Run python -m app.diagnose gemini-basic."
+    if "location" in message or "region" in message or "billing" in message:
+        return "Check regional availability and project tier. Keep Gemini disabled until verified."
+    if "model" in message and ("not found" in message or "not supported" in message):
+        return "Check GEMINI_MODEL and available models in this AI Studio project."
+    return None
+
+
 def issue(exc):
     status = getattr(exc, "status_code", None) or getattr(exc, "code", None)
     if isinstance(status, int):
+        if status in (400, 403, 404) and (hint := gemini_hint(exc)):
+            return f"HTTP {status}. {hint}"
         hint = {
             400: "Check the key, model support and JSON schema.",
             401: "Check the provider key in the root .env.",
@@ -41,7 +75,7 @@ def issue(exc):
 
 
 async def probe(name):
-    provider = ROUTES[name]
+    provider = "gemini" if name == "gemini-basic" else ROUTES[name]
     key = "GEMINI_API_KEY" if provider == "gemini" else "GROQ_API_KEY"
     if not os.getenv(key, "").strip():
         print(name, "SKIPPED. Missing", key)
@@ -53,6 +87,16 @@ async def probe(name):
     started = time.perf_counter()
     try:
         async with asyncio.timeout(4):
+            if name == "gemini-basic":
+                reply = await extract.gemini_request("Reply with the word OK.", basic=True)
+                print(
+                    name,
+                    "PASS" if reply else "EMPTY",
+                    "plain text",
+                    round((time.perf_counter() - started) * 1000),
+                    "ms",
+                )
+                return bool(reply)
             result = await extract.call(provider, payload)
     except Exception as exc:  # noqa: BLE001 - never print provider exceptions or credentials
         print(name, "FAIL.", issue(exc))
@@ -114,7 +158,7 @@ async def run(target):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("target", choices=["db", "db-compare", "models", *ROUTES])
+    parser.add_argument("target", choices=["db", "db-compare", "models", "gemini-basic", *ROUTES])
     args = parser.parse_args()
     load_dotenv(Path(__file__).resolve().parents[1] / ".env")
     logging.disable(logging.CRITICAL)
