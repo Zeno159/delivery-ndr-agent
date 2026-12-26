@@ -12,7 +12,7 @@ from typing import Literal
 from uuid import UUID
 
 from cryptography.fernet import InvalidToken
-from fastapi import APIRouter, Depends, HTTPException, Request, Response
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request, Response
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, SecretStr
@@ -51,6 +51,7 @@ class Version(BaseModel):
 class Input(Version):
     text: str = Field(min_length=1, max_length=2000)
     client_id: UUID
+    acknowledge_early: bool = False
 
 
 class Command(Version):
@@ -500,10 +501,11 @@ def mount_desk(app, services):
                 reminder=c.reminder,
                 question=c.question,
                 hold=c.state in HELD_CASES or has_write,
-                followup=bool(c.state == "review" and c.committed),
+                followup=c.state == "review",
                 templates={k: say(c.language, k) for k in CODES},
                 messages=[
-                    {"at": m.at, "role": m.role, "text": vault.open(m.content), "route": m.route} for m in messages
+                    {"at": m.at, "role": m.role, "text": vault.open(m.content), "route": m.route}
+                    for m in messages
                 ],
                 events=[
                     {
@@ -518,7 +520,7 @@ def mount_desk(app, services):
             )
 
     @router.post("/cases/{cid}/messages")
-    async def customer(request: Request, cid: str, data: Input):
+    async def customer(request: Request, cid: str, data: Input, background: BackgroundTasks):
         db, vault, http = services()
         tenant, _ = auth(request, vault)
         async with db() as s:
@@ -544,7 +546,18 @@ def mount_desk(app, services):
                 if data.version != version(vault, c) or not data.text.strip() or c.event != event:
                     raise Conflict()
             stamp = (c.turn_no, c.revision, c.state, c.owner, c.reminded)
-        await turn(db, vault, http, cid, data.text, stamp=stamp, client_id=str(data.client_id))
+        await turn(
+            db,
+            vault,
+            http,
+            cid,
+            data.text,
+            stamp=stamp,
+            client_id=str(data.client_id),
+            background=background
+            if data.acknowledge_early and not tenant.startswith("demo:")
+            else None,
+        )
         return {"ok": True}
 
     @router.post("/cases/{cid}/control")
@@ -587,7 +600,7 @@ def mount_desk(app, services):
             elif data.action == "handoff":
                 c.owner = None
             elif await held(s, c) and not (
-                c.state == "review" and c.committed and data.action in ("send", "close")
+                c.state == "review" and data.action in ("send", "close")
             ):
                 raise Conflict()
             elif data.action == "close":
@@ -614,7 +627,6 @@ def mount_desk(app, services):
                 data.action in ("claim", "transfer")
                 and c.state == "review"
                 and not await paused_for(s, ship)
-                and (c.committed or not await held(s, c))
             ):
                 c.turn_no += 1
                 save(

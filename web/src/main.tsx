@@ -175,6 +175,8 @@ function App() {
     queryKey: ["case", cid],
     queryFn: () => api<Detail>(path),
     enabled: !!cid && tab === 0,
+    refetchInterval: (q) =>
+      chat && q.state.data?.state === "pending" ? 1500 : 5000,
   });
   const c = detail.data;
   const stale = desk.isError || detail.isError;
@@ -204,8 +206,9 @@ function App() {
     } finally {
       if (suffix === "/open") await desk.refetch();
       else {
-        void desk.refetch();
+        // Give the conversation priority over aggregate metrics on a small DB pool.
         if (cid && tab === 0) await detail.refetch();
+        if (!chat || !suffix.endsWith("/messages")) void desk.refetch();
       }
       setBusy(false);
     }
@@ -723,6 +726,12 @@ function CasePane({ c, d, act, disabled, back }: Props & { back: () => void }) {
           Delivery
         </button>
       </div>
+      {c.question === "address_review" && (
+        <div className="flag">
+          Address change requested · Review the courier record before any
+          change.
+        </div>
+      )}
       {c.restart && (
         <div className="flag">
           Restart requested · Outbound remains blocked pending consent review.
@@ -900,6 +909,7 @@ function Customer({
     setInflight({ text: value, count: c.messages.length });
     const ok = await act("/cases/" + c.id + "/messages", {
       text: value.trim(),
+      acknowledge_early: !d.demo,
       version: typed ? composed.current.version : c.version,
       client_id: typed ? composed.current.id : crypto.randomUUID(),
     });
@@ -956,14 +966,21 @@ function Customer({
           <select
             aria-label="Language"
             disabled={!available || disabled || d.paused}
-            value={c.language}
+            value={c.language === "hinglish" ? "" : c.language}
             onChange={(e) => send(languages[e.target.value])}
           >
-            {Object.entries(languages).map(([k, v]) => (
-              <option key={k} value={k}>
-                {v}
+            {c.language === "hinglish" && (
+              <option value="" disabled hidden>
+                Auto
               </option>
-            ))}
+            )}
+            {Object.entries(languages)
+              .filter(([k]) => k !== "hinglish")
+              .map(([k, v]) => (
+                <option key={k} value={k}>
+                  {v}
+                </option>
+              ))}
           </select>
           <ChevronDown />
         </label>
@@ -1007,7 +1024,10 @@ function Customer({
               </>
             )}
             {active &&
-              c.reason === "ADDRESS_ISSUE" &&
+              (c.reason === "ADDRESS_ISSUE" ||
+                ["ADDRESS_ISSUE", "city", "landmark", "pin"].includes(
+                  c.question,
+                )) &&
               c.state !== "awaiting" && (
                 <Address c={c} disabled={disabled} send={send} demo={d.demo} />
               )}

@@ -206,6 +206,18 @@ COPY = {
         "टीम इसकी जाँच करेगी। किसी नए बदलाव की पुष्टि नहीं हुई है।",
         "குழு இதைச் சரிபார்க்க வேண்டும். புதிய மாற்றம் உறுதி செய்யப்படவில்லை.",
     ),
+    "address_review": (
+        "I’ve flagged your address request for support. The address hasn’t been changed. Please wait for a team member before sharing the new details.",
+        "Address ki request support team ko bhej di hai. Address abhi badla nahi hai. Nayi details dene se pehle team ka wait karein.",
+        "पता बदलने का अनुरोध सहायता टीम को भेज दिया है। पता अभी नहीं बदला है। नई जानकारी देने से पहले टीम के जवाब का इंतज़ार करें।",
+        "முகவரி மாற்றக் கோரிக்கையை உதவிக் குழுவுக்கு அனுப்பியுள்ளேன். முகவரி இன்னும் மாறவில்லை. புதிய விவரங்களைப் பகிரும் முன் குழுவின் பதிலுக்குக் காத்திருக்கவும்.",
+    ),
+    "write_review": (
+        "I couldn’t verify the delivery update. I’ve passed it to support for review. Please don’t submit it again.",
+        "Delivery update verify nahi hua. Support team check karegi. Request dobara na bhejein.",
+        "डिलीवरी बदलाव की पुष्टि नहीं हो सकी। सहायता टीम इसकी जाँच करेगी। अनुरोध दोबारा न भेजें।",
+        "விநியோக மாற்றத்தை உறுதிப்படுத்த முடியவில்லை. உதவிக் குழு சரிபார்க்கும். மீண்டும் கோரிக்கை அனுப்ப வேண்டாம்.",
+    ),
     "pending": (
         "We’ve noted your request. We’re checking the update.",
         "Request mil gayi. Team check kar rahi hai.",

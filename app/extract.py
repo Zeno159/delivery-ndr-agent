@@ -201,28 +201,42 @@ def mask(text):
     return " ".join(tokens) if len(tokens) <= 96 and any(t != "[X]" for t in tokens) else ""
 
 
-async def call(provider, payload):
+def gemini_schema():
+    # Keep nullable fields simple on the wire. Extraction still checks the exact
+    # slot whitelist and integer offsets locally, even on a schema-valid response.
     schema = Extraction.model_json_schema()
-    if provider == "gemini":
-        from google import genai
-        from google.genai import types
+    fields = schema["properties"]
+    fields["offset"] = {"type": ["integer", "null"], "minimum": 0, "maximum": 3}
+    fields["slot"] = {
+        "type": ["string", "null"],
+        "description": "Use morning, afternoon, evening or null.",
+    }
+    return schema
 
-        opts = types.HttpOptions(timeout=3800, retry_options=types.HttpRetryOptions(attempts=1))
-        async with genai.Client(
-            api_key=os.environ["GEMINI_API_KEY"], http_options=opts
-        ).aio as client:
-            result = await client.models.generate_content(
-                model=os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite"),
-                contents=payload,
-                config=types.GenerateContentConfig(
-                    system_instruction=SYSTEM,
-                    temperature=0,
-                    response_mime_type="application/json",
-                    response_json_schema=schema,
-                    max_output_tokens=512,
-                ),
-            )
-            return Extraction.model_validate_json(result.text)
+
+async def gemini_request(payload, *, basic=False):
+    from google import genai
+    from google.genai import types
+
+    opts = types.HttpOptions(timeout=3800, retry_options=types.HttpRetryOptions(attempts=1))
+    config = types.GenerateContentConfig(temperature=0, max_output_tokens=512)
+    if not basic:
+        config.system_instruction = SYSTEM
+        config.response_mime_type = "application/json"
+        config.response_json_schema = gemini_schema()
+    async with genai.Client(api_key=os.environ["GEMINI_API_KEY"], http_options=opts).aio as client:
+        result = await client.models.generate_content(
+            model=os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite"),
+            contents=payload,
+            config=config,
+        )
+    return result.text
+
+
+async def call(provider, payload):
+    if provider == "gemini":
+        return Extraction.model_validate_json(await gemini_request(payload))
+    schema = Extraction.model_json_schema()
     from groq import AsyncGroq
 
     model = (
