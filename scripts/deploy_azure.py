@@ -24,7 +24,7 @@ IMAGE = "rescue"
 ARM = "https://management.azure.com"
 VERSION = "2024-03-01"
 FLAGS = {
-    "AUTH_MODE": "entra",
+    "AUTH_MODE": "token",
     "MODEL_ENABLED": "true",
     "ALLOW_GEMINI_MASKED": "false",
     "EVAL_ENABLED": "true",
@@ -111,23 +111,21 @@ def settings():
     keys = (
         "DATABASE_URL",
         "CREDENTIAL_KEY",
+        "OPS_ACCESS_TOKEN",
         "POLL_TMS_KEY",
         "GROQ_API_KEY",
         "JOB_SECRET",
-        "ENTRA_TENANT_ID",
-        "ENTRA_CLIENT_ID",
     )
     data = {k: values.get(k) for k in keys}
     _SENSITIVE_VALUES.extend(v for v in data.values() if v)
-    if not all(data.values()) or len(data["JOB_SECRET"]) < 32:
-        raise ValueError(
-            "Set the five Azure release secrets and Entra tenant/client IDs in the repository .env."
-        )
-    guid = r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
-    if not re.fullmatch(guid, data["ENTRA_TENANT_ID"]) or not re.fullmatch(
-        guid, data["ENTRA_CLIENT_ID"]
+    if (
+        not all(data.values())
+        or min(len(data[key]) for key in ("OPS_ACCESS_TOKEN", "JOB_SECRET")) < 32
     ):
-        raise ValueError("Use Entra tenant and application client GUIDs in the root .env.")
+        raise ValueError(
+            "Set the six Azure release values in .env; OPS_ACCESS_TOKEN and JOB_SECRET "
+            "must each be at least 32 characters."
+        )
     Fernet(data["CREDENTIAL_KEY"])
     db = make_url(data["DATABASE_URL"])
     if (
