@@ -1,3 +1,5 @@
+import json
+
 import httpx
 from cryptography.fernet import Fernet
 
@@ -104,6 +106,31 @@ def test_existing_resource_group_is_reused_for_selected_resource_region(monkeypa
             "tsv",
         ),
     ]
+
+
+def test_existing_registry_and_identity_are_reused(monkeypatch):
+    calls = []
+    registry = {
+        "loginServer": "ndr.azurecr.io",
+        "id": "/subscriptions/test/registries/ndr",
+    }
+    identity = {"principalId": "principal-id"}
+
+    def fake_az(*args, output="none"):
+        calls.append((args, output))
+        if args[:2] == ("acr", "list") or args[:2] == ("identity", "list"):
+            return '["ndr"]' if args[0] == "acr" else '["ndr-image-pull"]'
+        if args[:2] == ("acr", "show"):
+            return json.dumps(registry)
+        if args[:2] == ("identity", "show"):
+            return json.dumps(identity)
+        return ""
+
+    monkeypatch.setattr(deploy_azure, "az", fake_az)
+
+    assert deploy_azure.ensure_registry("ndr", "indiasouthcentral") == registry
+    assert deploy_azure.ensure_identity("ndr-image-pull", "indiasouthcentral") == identity
+    assert not any(args[:2] in (("acr", "create"), ("identity", "create")) for args, _ in calls)
 
 
 def test_arm_diagnostics_are_bounded_and_redact_secrets(monkeypatch):

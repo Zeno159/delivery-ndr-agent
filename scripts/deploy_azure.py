@@ -156,6 +156,39 @@ def ensure_resource_group(location):
     az("group", "create", "-n", GROUP, "-l", location)
 
 
+def ensure_registry(name, location):
+    existing = json.loads(az("acr", "list", "-g", GROUP, "--query", "[].name", output="json"))
+    if name not in existing:
+        az(
+            "acr",
+            "create",
+            "-g",
+            GROUP,
+            "-n",
+            name,
+            "--sku",
+            "Basic",
+            "-l",
+            location,
+            "--role-assignment-mode",
+            "rbac",
+        )
+    else:
+        print(f"Using existing registry {name}.", flush=True)
+    az("acr", "config", "authentication-as-arm", "update", "-r", name, "--status", "Enabled")
+    return json.loads(az("acr", "show", "-g", GROUP, "-n", name, output="json"))
+
+
+def ensure_identity(name, location):
+    existing = json.loads(az("identity", "list", "-g", GROUP, "--query", "[].name", output="json"))
+    if name in existing:
+        print(f"Using existing image-pull identity {name}.", flush=True)
+        return json.loads(az("identity", "show", "-g", GROUP, "-n", name, output="json"))
+    return json.loads(
+        az("identity", "create", "-g", GROUP, "-n", name, "-l", location, output="json")
+    )
+
+
 def image_context(destination):
     root = ROOT
     files = [Path(p) for p in ("Dockerfile", "alembic.ini", "pyproject.toml")]
@@ -258,25 +291,8 @@ def deploy(location, local_build):
         az("provider", "register", "--namespace", provider, "--wait")
     az("extension", "add", "-n", "containerapp", "--upgrade")
     ensure_resource_group(location)
-    az(
-        "acr",
-        "create",
-        "-g",
-        GROUP,
-        "-n",
-        registry,
-        "--sku",
-        "Basic",
-        "-l",
-        location,
-        "--role-assignment-mode",
-        "rbac",
-    )
-    az("acr", "config", "authentication-as-arm", "update", "-r", registry, "--status", "Enabled")
-    acr = json.loads(az("acr", "show", "-g", GROUP, "-n", registry, output="json"))
-    identity = json.loads(
-        az("identity", "create", "-g", GROUP, "-n", "ndr-image-pull", "-l", location, output="json")
-    )
+    acr = ensure_registry(registry, location)
+    identity = ensure_identity("ndr-image-pull", location)
     grants = json.loads(az("role", "assignment", "list", "--scope", acr["id"], output="json"))
     if not any(
         g["principalId"] == identity["principalId"] and g["roleDefinitionName"] == "AcrPull"
