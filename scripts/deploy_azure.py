@@ -141,6 +141,21 @@ def settings():
     return data
 
 
+def ensure_resource_group(location):
+    exists = az("group", "exists", "--name", GROUP, output="tsv").strip().lower()
+    if exists == "true":
+        current = az("group", "show", "--name", GROUP, "--query", "location", output="tsv").strip()
+        print(
+            f"Using existing resource group {GROUP} (metadata location: {current}); "
+            f"deploying resources to {location}.",
+            flush=True,
+        )
+        return
+    if exists != "false":
+        raise RuntimeError(f"Unexpected response checking resource group {GROUP}.")
+    az("group", "create", "-n", GROUP, "-l", location)
+
+
 def image_context(destination):
     root = ROOT
     files = [Path(p) for p in ("Dockerfile", "alembic.ini", "pyproject.toml")]
@@ -242,7 +257,7 @@ def deploy(location, local_build):
     ):
         az("provider", "register", "--namespace", provider, "--wait")
     az("extension", "add", "-n", "containerapp", "--upgrade")
-    az("group", "create", "-n", GROUP, "-l", location)
+    ensure_resource_group(location)
     az(
         "acr",
         "create",

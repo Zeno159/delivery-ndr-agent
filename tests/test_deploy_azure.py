@@ -86,6 +86,26 @@ def test_azure_manifest_uses_token_login_and_stores_operator_token():
     assert {"name": "ENTRA_TENANT_ID", "value": "tenant-id"} not in container["env"]
 
 
+def test_existing_resource_group_is_reused_for_selected_resource_region(monkeypatch):
+    calls = []
+
+    def fake_az(*args, output="none"):
+        calls.append((args, output))
+        return "true" if args[:2] == ("group", "exists") else "centralindia"
+
+    monkeypatch.setattr(deploy_azure, "az", fake_az)
+
+    deploy_azure.ensure_resource_group("westindia")
+
+    assert calls == [
+        (("group", "exists", "--name", deploy_azure.GROUP), "tsv"),
+        (
+            ("group", "show", "--name", deploy_azure.GROUP, "--query", "location"),
+            "tsv",
+        ),
+    ]
+
+
 def test_arm_diagnostics_are_bounded_and_redact_secrets(monkeypatch):
     monkeypatch.setattr(deploy_azure, "_SENSITIVE_VALUES", ["private-value"])
     response = httpx.Response(
