@@ -24,7 +24,7 @@ IMAGE = "rescue"
 ARM = "https://management.azure.com"
 VERSION = "2024-03-01"
 FLAGS = {
-    "AUTH_MODE": "entra",
+    "AUTH_MODE": "token",
     "MODEL_ENABLED": "true",
     "ALLOW_GEMINI_MASKED": "false",
     "EVAL_ENABLED": "true",
@@ -111,23 +111,21 @@ def settings():
     keys = (
         "DATABASE_URL",
         "CREDENTIAL_KEY",
+        "OPS_ACCESS_TOKEN",
         "POLL_TMS_KEY",
         "GROQ_API_KEY",
         "JOB_SECRET",
-        "ENTRA_TENANT_ID",
-        "ENTRA_CLIENT_ID",
     )
     data = {k: values.get(k) for k in keys}
     _SENSITIVE_VALUES.extend(v for v in data.values() if v)
-    if not all(data.values()) or len(data["JOB_SECRET"]) < 32:
-        raise ValueError(
-            "Set the five Azure release secrets and Entra tenant/client IDs in the repository .env."
-        )
-    guid = r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
-    if not re.fullmatch(guid, data["ENTRA_TENANT_ID"]) or not re.fullmatch(
-        guid, data["ENTRA_CLIENT_ID"]
+    if (
+        not all(data.values())
+        or min(len(data[key]) for key in ("OPS_ACCESS_TOKEN", "JOB_SECRET")) < 32
     ):
-        raise ValueError("Use Entra tenant and application client GUIDs in the root .env.")
+        raise ValueError(
+            "Set the six Azure release values in .env; OPS_ACCESS_TOKEN and JOB_SECRET "
+            "must each be at least 32 characters."
+        )
     Fernet(data["CREDENTIAL_KEY"])
     db = make_url(data["DATABASE_URL"])
     if (
@@ -141,6 +139,54 @@ def settings():
     ):
         raise ValueError("Use the verified Mumbai session pooler URL with TLS in the root .env.")
     return data
+
+
+def ensure_resource_group(location):
+    exists = az("group", "exists", "--name", GROUP, output="tsv").strip().lower()
+    if exists == "true":
+        current = az("group", "show", "--name", GROUP, "--query", "location", output="tsv").strip()
+        print(
+            f"Using existing resource group {GROUP} (metadata location: {current}); "
+            f"deploying resources to {location}.",
+            flush=True,
+        )
+        return
+    if exists != "false":
+        raise RuntimeError(f"Unexpected response checking resource group {GROUP}.")
+    az("group", "create", "-n", GROUP, "-l", location)
+
+
+def ensure_registry(name, location):
+    existing = json.loads(az("acr", "list", "-g", GROUP, "--query", "[].name", output="json"))
+    if name not in existing:
+        az(
+            "acr",
+            "create",
+            "-g",
+            GROUP,
+            "-n",
+            name,
+            "--sku",
+            "Basic",
+            "-l",
+            location,
+            "--role-assignment-mode",
+            "rbac",
+        )
+    else:
+        print(f"Using existing registry {name}.", flush=True)
+    az("acr", "config", "authentication-as-arm", "update", "-r", name, "--status", "Enabled")
+    return json.loads(az("acr", "show", "-g", GROUP, "-n", name, output="json"))
+
+
+def ensure_identity(name, location):
+    existing = json.loads(az("identity", "list", "-g", GROUP, "--query", "[].name", output="json"))
+    if name in existing:
+        print(f"Using existing image-pull identity {name}.", flush=True)
+        return json.loads(az("identity", "show", "-g", GROUP, "-n", name, output="json"))
+    return json.loads(
+        az("identity", "create", "-g", GROUP, "-n", name, "-l", location, output="json")
+    )
 
 
 def image_context(destination):
@@ -244,26 +290,9 @@ def deploy(location, local_build):
     ):
         az("provider", "register", "--namespace", provider, "--wait")
     az("extension", "add", "-n", "containerapp", "--upgrade")
-    az("group", "create", "-n", GROUP, "-l", location)
-    az(
-        "acr",
-        "create",
-        "-g",
-        GROUP,
-        "-n",
-        registry,
-        "--sku",
-        "Basic",
-        "-l",
-        location,
-        "--role-assignment-mode",
-        "rbac",
-    )
-    az("acr", "config", "authentication-as-arm", "update", "-r", registry, "--status", "Enabled")
-    acr = json.loads(az("acr", "show", "-g", GROUP, "-n", registry, output="json"))
-    identity = json.loads(
-        az("identity", "create", "-g", GROUP, "-n", "ndr-image-pull", "-l", location, output="json")
-    )
+    ensure_resource_group(location)
+    acr = ensure_registry(registry, location)
+    identity = ensure_identity("ndr-image-pull", location)
     grants = json.loads(az("role", "assignment", "list", "--scope", acr["id"], output="json"))
     if not any(
         g["principalId"] == identity["principalId"] and g["roleDefinitionName"] == "AcrPull"
