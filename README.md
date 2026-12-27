@@ -2,7 +2,27 @@
 
 A React, FastAPI and PostgreSQL application for handling failed deliveries. Each customer sees the proposed change in their language and confirms it before the transport management system (TMS) is updated. A durable outbox checks for an existing effect after timeouts and restarts.
 
-**Phase 5E · 26 December 2026.** The sandbox connection, customer chat, operator desk, feedback and evaluator routes are ready for local review. Public deployment is pending. See [the discovery note](docs/discovery.md) for pilot targets, risks and scope.
+**Hackathon pilot · 27 December 2026.** The public Azure deployment is live in East Asia. The React page, liveness/readiness endpoints, desk session protection, scheduler authorization, and both evaluator routes passed the read-only release checks. The deployed app also loaded in an incognito window. The synthetic booking check has not been run against this deployment. See [the discovery note](docs/discovery.md) for pilot targets, risks and scope.
+
+**Live app:** https://dellivery-ndr.purpleflower-743f726a.eastasia.azurecontainerapps.io
+
+## Feature status and test access
+
+- **Ready for demo:** isolated practice desk and customer chat; English, Hindi, Tamil and Hinglish flows; operator queue, feedback and health views; explicit confirmation before a TMS write; durable outbox and reconciliation; evaluator HTTP routes.
+- **Verified for this deployment:** public HTTPS page in incognito, `/health/live`, `/health/ready`, desk session required, scheduler endpoint rejects unauthenticated calls, and both evaluator routes return the expected validation response to empty/invalid input.
+- **Not verified on this deployment:** a synthetic live TMS booking, production traffic, real delivery lift, and sustained-load performance. The replay figures below are local simulated-TMS development evidence, not live Azure benchmark results.
+- **Demo login:** none. Judges can use the isolated practice desk without an account.
+- **Sandbox operator login:** enter the locally configured `OPS_ACCESS_TOKEN` from your private `.env` on **Sandbox sign-in**. Do not publish or share this shared pilot token; it grants operator access to the configured sandbox tenant.
+- See [architecture and trade-offs](ARCHITECTURE.md) and the [deployment guide](docs/release.md).
+
+## AI usage log
+
+| Date | Use | Human verification |
+|---|---|---|
+| 2026-12-27 | GitHub Copilot assisted with deployment/authentication review, Azure deployment hardening, focused tests and documentation updates. | The owner ran the Azure deployment and read-only release checks, then confirmed the app worked in an incognito browser. |
+| Runtime | Groq performs bounded structured extraction for unresolved customer messages; optional Gemini fallback is separately gated. | Schema and business rules are checked locally. Models cannot write customer replies, authorize bookings or override consent; a customer must confirm a proposal before a TMS mutation. |
+
+Do not send `.env` values, access tokens, or real customer records to AI tools. Provider enablement and data minimization are documented under [Conversation and model configuration](#conversation-and-model-configuration).
 
 ## Replay evidence
 
