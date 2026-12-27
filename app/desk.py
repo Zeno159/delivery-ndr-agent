@@ -1,5 +1,6 @@
 """Same-origin review desk and customer simulator. No evaluator tenant enumeration."""
 
+import base64
 import json
 import os
 import secrets
@@ -11,7 +12,11 @@ from statistics import median
 from typing import Literal
 from uuid import UUID
 
+import httpx
+from cryptography.exceptions import InvalidSignature
 from cryptography.fernet import InvalidToken
+from cryptography.hazmat.primitives import hashes
+from cryptography.hazmat.primitives.asymmetric import padding, rsa
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request, Response
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
@@ -34,6 +39,7 @@ COOKIE = "ndr_desk"
 TTL = 86400
 CODES = ("FUTURE_DELIVERY_REQUESTED", "ADDRESS_ISSUE", "COD_NOT_READY", "CUSTOMER_REFUSED", "menu")
 ACTIONS = ("address", "payment-mode", "reattempt")
+_ENTRA_JWKS = {}
 
 
 class Login(BaseModel):
@@ -90,16 +96,163 @@ def scope(vault):
     return vault.digest("ops", token, key) if key and len(token) >= 32 else None
 
 
-def auth(request, vault):
+def jwt_part(value):
+    padding_size = (-len(value)) % 4
+    return base64.b64decode(value + "=" * padding_size, altchars=b"-_", validate=True)
+
+
+async def entra_jwks(tenant_id, refresh=False):
+    cached = _ENTRA_JWKS.get(tenant_id)
+    now = time.monotonic()
+    if not refresh and cached and cached[0] > now:
+        return cached[1]
+    if refresh and cached and cached[2] > now - 60:
+        return cached[1]
+    url = f"https://login.microsoftonline.com/{tenant_id}/discovery/v2.0/keys"
+    try:
+        async with httpx.AsyncClient(timeout=5) as client:
+            response = await client.get(url)
+            response.raise_for_status()
+        payload = response.json()
+        keys = payload.get("keys", []) if isinstance(payload, dict) else []
+    except (httpx.HTTPError, ValueError) as exc:
+        raise HTTPException(503, "Identity provider keys are unavailable.") from exc
+    if not isinstance(keys, list) or not keys:
+        raise HTTPException(503, "Identity provider keys are unavailable.")
+    _ENTRA_JWKS[tenant_id] = (time.monotonic() + 3600, keys, time.monotonic())
+    return keys
+
+
+async def entra_identity(request):
+    if os.getenv("AUTH_MODE", "token").lower() != "entra":
+        return None
+    tenant_id = os.getenv("ENTRA_TENANT_ID", "").lower()
+    client_id = os.getenv("ENTRA_CLIENT_ID", "").lower()
+    token = request.headers.get("x-ms-token-aad-id-token", "")
+    if not tenant_id or not client_id or len(token) > 16384:
+        return None
+    try:
+        encoded_header, encoded_claims, encoded_signature = token.split(".")
+        header = json.loads(jwt_part(encoded_header))
+        claims = json.loads(jwt_part(encoded_claims))
+        signature = jwt_part(encoded_signature)
+    except (ValueError, TypeError, UnicodeDecodeError):
+        return None
+    if (
+        not isinstance(header, dict)
+        or header.get("alg") != "RS256"
+        or not isinstance(header.get("kid"), str)
+        or not isinstance(claims, dict)
+    ):
+        return None
+    audience = claims.get("aud")
+    audiences = audience if isinstance(audience, list) else [audience]
+    valid_audience = any(
+        isinstance(value, str) and value.lower() == client_id for value in audiences
+    )
+    if (
+        claims.get("tid") != tenant_id
+        or claims.get("iss") != f"https://login.microsoftonline.com/{tenant_id}/v2.0"
+        or not valid_audience
+    ):
+        return None
+    keys = await entra_jwks(tenant_id)
+    key = next(
+        (item for item in keys if isinstance(item, dict) and item.get("kid") == header["kid"]),
+        None,
+    )
+    if key is None:
+        keys = await entra_jwks(tenant_id, refresh=True)
+        key = next(
+            (item for item in keys if isinstance(item, dict) and item.get("kid") == header["kid"]),
+            None,
+        )
+    if (
+        not isinstance(key, dict)
+        or key.get("kty") != "RSA"
+        or key.get("use") not in (None, "sig")
+        or key.get("alg") not in (None, "RS256")
+        or not isinstance(key.get("n"), str)
+        or not isinstance(key.get("e"), str)
+    ):
+        return None
+    try:
+        public_key = rsa.RSAPublicNumbers(
+            int.from_bytes(jwt_part(key["e"]), "big"),
+            int.from_bytes(jwt_part(key["n"]), "big"),
+        ).public_key()
+        public_key.verify(
+            signature,
+            f"{encoded_header}.{encoded_claims}".encode("ascii"),
+            padding.PKCS1v15(),
+            hashes.SHA256(),
+        )
+    except (InvalidSignature, ValueError, TypeError, UnicodeEncodeError):
+        return None
+    now = time.time()
+    not_before = claims.get("nbf")
+    if (
+        claims.get("tid") != tenant_id
+        or claims.get("iss") != f"https://login.microsoftonline.com/{tenant_id}/v2.0"
+        or not valid_audience
+        or not isinstance(claims.get("exp"), (int, float))
+        or claims["exp"] <= now
+        or (not_before is not None and not isinstance(not_before, (int, float)))
+        or (isinstance(not_before, (int, float)) and not_before > now + 120)
+        or not isinstance(claims.get("oid"), str)
+        or not claims["oid"]
+    ):
+        return None
+    roles = claims.get("roles", [])
+    if not isinstance(roles, list):
+        roles = []
+    return {
+        "actor": "entra:" + claims["oid"],
+        "roles": {role for role in roles if isinstance(role, str)},
+    }
+
+
+async def auth(request, vault):
     try:
         data = json.loads(vault.cipher.decrypt(request.cookies.get(COOKIE, "").encode(), ttl=TTL))
-        if not data["tenant"].startswith("demo:") and (
-            not data["scope"] or data["scope"] != scope(vault)
-        ):
-            raise HTTPException(401)
-        return data["tenant"], data["actor"]
+        tenant, actor = data["tenant"], data["actor"]
+        if not tenant.startswith("demo:"):
+            if os.getenv("AUTH_MODE", "token").lower() == "entra":
+                identity = await entra_identity(request)
+                if data.get("auth_mode") != "entra" or not identity or identity["actor"] != actor:
+                    raise HTTPException(401)
+            elif (
+                data.get("auth_mode") == "entra"
+                or not data.get("scope")
+                or data["scope"] != scope(vault)
+            ):
+                raise HTTPException(401)
+        request.state.entra_identity = (
+            identity
+            if not tenant.startswith("demo:") and data.get("auth_mode") == "entra"
+            else None
+        )
+        return tenant, actor
     except (InvalidToken, KeyError, ValueError):
         raise HTTPException(401) from None
+
+
+def require_role(request, required, tenant):
+    if tenant.startswith("demo:"):
+        return
+    identity = getattr(request.state, "entra_identity", None)
+    if not identity:
+        if os.getenv("AUTH_MODE", "token").lower() == "entra":
+            raise HTTPException(401)
+        return
+    roles = identity["roles"]
+    allowed = {
+        "reader": {"Desk.Reader", "Desk.Operator", "Desk.Admin"},
+        "operator": {"Desk.Operator", "Desk.Admin"},
+        "admin": {"Desk.Admin"},
+    }[required]
+    if not roles.intersection(allowed):
+        raise HTTPException(403)
 
 
 async def guard(request: Request):
@@ -313,40 +466,83 @@ async def snapshot(s, tenant, actor):
     }
 
 
+def access_level(request):
+    identity = getattr(request.state, "entra_identity", None)
+    if not identity:
+        return "admin"
+    roles = identity["roles"]
+    if "Desk.Admin" in roles:
+        return "admin"
+    if "Desk.Operator" in roles:
+        return "operator"
+    return "reader"
+
+
 def mount_desk(app, services):
     router = APIRouter(prefix="/api/desk", dependencies=[Depends(guard)])
+
+    @router.get("/auth-mode")
+    async def auth_mode():
+        mode = "entra" if os.getenv("AUTH_MODE", "token").lower() == "entra" else "token"
+        return {"mode": mode}
 
     @router.post("/session")
     async def session(request: Request, response: Response, login: Login):
         db, vault, http = services()
         if login.token:
+            if os.getenv("AUTH_MODE", "token").lower() == "entra":
+                raise HTTPException(403)
             if not scope(vault) or not secrets.compare_digest(
                 login.token.get_secret_value().encode(), os.environ["OPS_ACCESS_TOKEN"].encode()
             ):
                 raise HTTPException(403)
             tenant = (await TMS.register(db, vault, http, os.environ["POLL_TMS_KEY"])).tenant
+            actor = uid()
+            auth_mode = "token"
         else:
             try:
-                auth(request, vault)
-                return {"ok": True}
+                existing_tenant, _ = await auth(request, vault)
+                identity = await entra_identity(request)
+                if not existing_tenant.startswith("demo:") or not identity:
+                    return {"ok": True}
             except HTTPException:
-                pass
-            if os.getenv("DESK_DEMO", "true").lower() != "true":
-                raise HTTPException(401)
-            tenant = "demo:" + uid()
-            async with db.begin() as s:
-                await s.execute(select(func.pg_advisory_xact_lock(57931)))
-                if (
-                    await s.scalar(
-                        select(func.count())
-                        .select_from(Tenant)
-                        .where(Tenant.id.startswith("demo:"))
-                    )
-                    >= 250
+                identity = await entra_identity(request)
+            if identity:
+                if not identity["roles"].intersection(
+                    {"Desk.Reader", "Desk.Operator", "Desk.Admin"}
                 ):
-                    raise HTTPException(429)
-                await demo.seed(s, vault, tenant)
-        token = vault.seal({"tenant": tenant, "actor": uid(), "scope": scope(vault)}).decode()
+                    raise HTTPException(403)
+                if not os.getenv("POLL_TMS_KEY"):
+                    raise HTTPException(503)
+                tenant = (await TMS.register(db, vault, http, os.environ["POLL_TMS_KEY"])).tenant
+                actor = identity["actor"]
+                auth_mode = "entra"
+            else:
+                if (
+                    os.getenv("AUTH_MODE", "token").lower() == "entra"
+                    and not os.getenv("DESK_DEMO", "true").lower() == "true"
+                ):
+                    raise HTTPException(401)
+                if os.getenv("DESK_DEMO", "true").lower() != "true":
+                    raise HTTPException(401)
+                tenant = "demo:" + uid()
+                actor = uid()
+                auth_mode = "demo"
+                async with db.begin() as s:
+                    await s.execute(select(func.pg_advisory_xact_lock(57931)))
+                    if (
+                        await s.scalar(
+                            select(func.count())
+                            .select_from(Tenant)
+                            .where(Tenant.id.startswith("demo:"))
+                        )
+                        >= 250
+                    ):
+                        raise HTTPException(429)
+                    await demo.seed(s, vault, tenant)
+        token = vault.seal(
+            {"tenant": tenant, "actor": actor, "scope": scope(vault), "auth_mode": auth_mode}
+        ).decode()
         response.set_cookie(
             COOKIE,
             token,
@@ -365,14 +561,16 @@ def mount_desk(app, services):
     @router.get("")
     async def desk(request: Request):
         db, vault, _ = services()
-        tenant, actor = auth(request, vault)
+        tenant, actor = await auth(request, vault)
+        require_role(request, "reader", tenant)
         async with db() as s:
-            return await snapshot(s, tenant, actor)
+            return {**await snapshot(s, tenant, actor), "access": access_level(request)}
 
     @router.post("/open")
     async def opening(request: Request, data: OpenShipment):
         db, vault, http = services()
-        tenant, _ = auth(request, vault)
+        tenant, _ = await auth(request, vault)
+        require_role(request, "operator", tenant)
         if tenant.startswith("demo:"):
             raise HTTPException(403)
         cid, _ = await workflow.start(TMS(db, vault, http, tenant), data.awb)
@@ -381,7 +579,8 @@ def mount_desk(app, services):
     @router.post("/cases/{cid}/feedback", status_code=201)
     async def feedback(request: Request, cid: str, data: Rating):
         db, vault, _ = services()
-        tenant, _ = auth(request, vault)
+        tenant, _ = await auth(request, vault)
+        require_role(request, "operator", tenant)
         async with db.begin() as s:
             c, ship = await checked(s, tenant, cid)
             if c.state not in (
@@ -409,7 +608,8 @@ def mount_desk(app, services):
     @router.post("/cases/{cid}/restart", status_code=202)
     async def restart(request: Request, cid: str):
         db, vault, _ = services()
-        tenant, _ = auth(request, vault)
+        tenant, _ = await auth(request, vault)
+        require_role(request, "operator", tenant)
         async with db.begin() as s:
             c, ship = await checked(s, tenant, cid)
             if not await blocked(s, ship):
@@ -425,7 +625,8 @@ def mount_desk(app, services):
     @router.get("/cases/{cid}/delivery")
     async def delivery(request: Request, cid: str):
         db, vault, http = services()
-        tenant, _ = auth(request, vault)
+        tenant, _ = await auth(request, vault)
+        require_role(request, "reader", tenant)
         async with db() as s:
             _c, ship = await checked(s, tenant, cid)
         obj = await TMS(db, vault, http, tenant).shipment(ship.awb)
@@ -456,7 +657,8 @@ def mount_desk(app, services):
     @router.get("/cases/{cid}")
     async def detail(request: Request, cid: str):
         db, vault, _ = services()
-        tenant, actor = auth(request, vault)
+        tenant, actor = await auth(request, vault)
+        require_role(request, "reader", tenant)
         async with db() as s:
             result = (
                 await s.execute(
@@ -522,7 +724,8 @@ def mount_desk(app, services):
     @router.post("/cases/{cid}/messages")
     async def customer(request: Request, cid: str, data: Input, background: BackgroundTasks):
         db, vault, http = services()
-        tenant, _ = auth(request, vault)
+        tenant, _ = await auth(request, vault)
+        require_role(request, "operator", tenant)
         async with db() as s:
             result = (
                 await s.execute(
@@ -563,7 +766,8 @@ def mount_desk(app, services):
     @router.post("/cases/{cid}/control")
     async def control(request: Request, cid: str, data: Command):
         db, vault, _ = services()
-        tenant, actor = auth(request, vault)
+        tenant, actor = await auth(request, vault)
+        require_role(request, "operator", tenant)
         async with db.begin() as s:
             c, ship = await checked(s, tenant, cid)
             if (
@@ -645,7 +849,8 @@ def mount_desk(app, services):
     @router.post("/pause")
     async def pause(request: Request, data: Pause):
         db, vault, _ = services()
-        tenant, _ = auth(request, vault)
+        tenant, _ = await auth(request, vault)
+        require_role(request, "admin", tenant)
         async with db.begin() as s:
             row = await s.get(Tenant, tenant, with_for_update=True)
             if paused():
@@ -667,7 +872,8 @@ def mount_desk(app, services):
     @router.post("/retry")
     async def retry(request: Request):
         db, vault, http = services()
-        tenant, _ = auth(request, vault)
+        tenant, _ = await auth(request, vault)
+        require_role(request, "admin", tenant)
         async with db() as s:
             if paused() or (await s.get(Tenant, tenant)).paused:
                 raise Conflict()

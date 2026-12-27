@@ -75,8 +75,34 @@ const tabNames = ["Queue", "Outcomes", "Feedback", "Health"];
 const tabs = [Inbox, ChartNoAxesColumn, Star, Activity];
 type Act = (path: string, body: object, ask?: string) => Promise<boolean>;
 
-function Login({ cancel }: { cancel?: () => void }) {
+function Login({
+  cancel,
+  entra,
+}: {
+  cancel?: () => void;
+  entra?: boolean;
+}) {
   const [error, setError] = useState("");
+  if (entra)
+    return (
+      <div className="login">
+        <form onSubmit={(e) => e.preventDefault()}>
+          <h2>Operator sign-in</h2>
+          <p>Use your organization Microsoft account to access the desk.</p>
+          <a
+            className="button primary"
+            href="/.auth/login/aad?post_login_redirect_uri=%2Fops"
+          >
+            Sign in with Microsoft
+          </a>
+          {cancel && (
+            <button type="button" onClick={cancel}>
+              Cancel
+            </button>
+          )}
+        </form>
+      </div>
+    );
   return (
     <div className="login">
       <form
@@ -123,11 +149,19 @@ function App() {
   const [query, setQuery] = useState(""),
     [filters, setFilters] = useState<Record<string, string>>({}),
     [more, setMore] = useState(false);
+  const authMode = useQuery({
+    queryKey: ["auth-mode"],
+    queryFn: () => api<{ mode: string }>("/auth-mode"),
+    staleTime: Infinity,
+    refetchInterval: false,
+  });
+  const entraMode = authMode.data?.mode === "entra";
   const session = useQuery({
     queryKey: ["session"],
     queryFn: () => api("/session", {}),
     staleTime: Infinity,
     refetchInterval: false,
+    enabled: authMode.isSuccess,
   });
   const desk = useQuery({
     queryKey: ["desk"],
@@ -220,13 +254,21 @@ function App() {
     history.replaceState(null, "", location.pathname + "?case=" + next);
   };
   if (login || session.error?.message.startsWith("Sign in"))
-    return <Login cancel={login ? () => setLogin(false) : undefined} />;
+    return (
+      <Login
+        entra={entraMode}
+        cancel={login ? () => setLogin(false) : undefined}
+      />
+    );
   if (!d)
     return (
       <div className="login">
-        {session.isError || desk.isError ? (
+        {authMode.isError || session.isError || desk.isError ? (
           <button onClick={() => location.reload()}>
-            {session.error?.message || desk.error?.message} · Reload
+            {authMode.error?.message ||
+              session.error?.message ||
+              desk.error?.message}{" "}
+            · Reload
           </button>
         ) : (
           "Opening the rescue desk…"
@@ -260,7 +302,16 @@ function App() {
           </div>
           {notice}
           {c ? (
-            <Customer key={cid} {...{ d, c, disabled, act, selectCase }} />
+            <Customer
+              key={cid}
+              {...{
+                d,
+                c,
+                disabled: disabled || d.access === "reader",
+                act,
+                selectCase,
+              }}
+            />
           ) : (
             <p>
               {cid
@@ -297,16 +348,32 @@ function App() {
           </nav>
           <button
             className="access"
-            title={d.demo ? "Open sandbox sign-in" : "Sign out"}
+            title={
+              d.demo
+                ? entraMode
+                  ? "Open Microsoft sign-in"
+                  : "Open sandbox sign-in"
+                : "Sign out"
+            }
             onClick={() =>
               d.demo
                 ? setLogin(true)
                 : confirm("Sign out of this desk?") &&
-                  api("/logout", {}).then(() => location.assign("/"))
+                  api("/logout", {}).then(() =>
+                    location.assign(
+                      entraMode
+                        ? "/.auth/logout?post_logout_redirect_uri=%2F"
+                        : "/",
+                    ),
+                  )
             }
           >
             {d.demo ? <LockKeyhole /> : <LogOut />}
-            {d.demo ? "Sandbox sign-in" : "Sign out"}
+            {d.demo
+              ? entraMode
+                ? "Operator sign-in"
+                : "Sandbox sign-in"
+              : "Sign out"}
           </button>
         </div>
       </header>
@@ -336,21 +403,23 @@ function App() {
             </div>
           </div>
           <div className="actions">
-            <button
-              disabled={disabled || d.locked}
-              onClick={() =>
-                act(
-                  "/pause",
-                  { paused: !d.paused },
-                  d.paused
-                    ? "Resume outbound messaging for this desk?"
-                    : "Pause outbound messaging for this desk? STOP will still work.",
-                )
-              }
-            >
-              {d.paused ? <Play /> : <Pause />}
-              {d.paused ? "Resume outbound" : "Pause outbound"}
-            </button>
+            {d.access === "admin" && (
+              <button
+                disabled={disabled || d.locked}
+                onClick={() =>
+                  act(
+                    "/pause",
+                    { paused: !d.paused },
+                    d.paused
+                      ? "Resume outbound messaging for this desk?"
+                      : "Pause outbound messaging for this desk? STOP will still work.",
+                  )
+                }
+              >
+                {d.paused ? <Play /> : <Pause />}
+                {d.paused ? "Resume outbound" : "Pause outbound"}
+              </button>
+            )}
             {cid && (
               <a className="button primary" href={"/chat?case=" + cid}>
                 Customer chat <ArrowUpRight />
@@ -397,7 +466,7 @@ function App() {
                 </div>
               ))}
             </div>
-            {!d.demo && (
+            {!d.demo && d.access !== "reader" && (
               <form
                 className="open"
                 onSubmit={(e) => {
@@ -509,7 +578,7 @@ function App() {
               {c ? (
                 <CasePane
                   key={c.id}
-                  {...{ c, d, act, disabled }}
+                  {...{ c, d, act, disabled: disabled || d.access === "reader" }}
                   back={() => setShow(false)}
                 />
               ) : (
@@ -1139,19 +1208,21 @@ function Report({ d, act, disabled, tab }: Omit<Props, "c"> & { tab: number }) {
         <p>
           Receipts recovered <b>{m.reconciled}</b>
         </p>
-        <button
-          disabled={!m.pending || disabled || d.paused}
-          onClick={() =>
-            act(
-              "/retry",
-              {},
-              "Check up to five due writes and retry only after verifying TMS state?",
-            )
-          }
-        >
-          <RefreshCw />
-          Retry due writes
-        </button>
+        {d.access === "admin" && (
+          <button
+            disabled={!m.pending || disabled || d.paused}
+            onClick={() =>
+              act(
+                "/retry",
+                {},
+                "Check up to five due writes and retry only after verifying TMS state?",
+              )
+            }
+          >
+            <RefreshCw />
+            Retry due writes
+          </button>
+        )}
       </section>
       <section>
         <h2>Write errors</h2>

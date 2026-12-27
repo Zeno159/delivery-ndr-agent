@@ -2,6 +2,7 @@
 
 import argparse
 import hashlib
+import importlib.util
 import json
 import re
 import shutil
@@ -9,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import traceback
 from pathlib import Path
 
 import httpx
@@ -22,6 +24,7 @@ IMAGE = "rescue"
 ARM = "https://management.azure.com"
 VERSION = "2024-03-01"
 FLAGS = {
+    "AUTH_MODE": "entra",
     "MODEL_ENABLED": "true",
     "ALLOW_GEMINI_MASKED": "false",
     "EVAL_ENABLED": "true",
@@ -30,6 +33,65 @@ FLAGS = {
     "COOKIE_SECURE": "true",
     "TIMER_PROFILE": "demo",
 }
+ROOT = Path(__file__).resolve().parents[1]
+_SENSITIVE_VALUES = []
+
+
+def safe_text(value):
+    text = str(value)
+    for secret in sorted(_SENSITIVE_VALUES, key=len, reverse=True):
+        if secret:
+            text = text.replace(secret, "[REDACTED]")
+    return text[:2000]
+
+
+def arm_error(result):
+    try:
+        payload = result.json()
+    except ValueError:
+        payload = {}
+    error = payload.get("error") if isinstance(payload, dict) else None
+    if not isinstance(error, dict):
+        error = {}
+    parts = [f"HTTP {result.status_code}"]
+    code = error.get("code")
+    message = error.get("message")
+    if code:
+        parts.append(safe_text(code))
+    if message:
+        parts.append(safe_text(message))
+    details = error.get("details")
+    if isinstance(details, list):
+        for detail in details[:3]:
+            if isinstance(detail, dict):
+                detail_code = detail.get("code")
+                detail_message = detail.get("message")
+                text = ": ".join(safe_text(v) for v in (detail_code, detail_message) if v)
+                if text:
+                    parts.append(text)
+    return "Azure rejected deployment: " + " — ".join(parts)
+
+
+def release_check(origin):
+    path = Path(__file__).resolve().with_name("check_release.py")
+    spec = importlib.util.spec_from_file_location("delivery_ndr_check_release", path)
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"Cannot load release checks from {path.name}.")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    with httpx.Client(base_url=origin, timeout=120) as site:
+        module.check_site(site)
+
+
+def verify_release(origin):
+    for attempt in range(3):
+        try:
+            release_check(origin)
+            return
+        except httpx.TransportError:
+            if attempt == 2:
+                raise
+            time.sleep(5)
 
 
 def command(args, capture=False):
@@ -45,18 +107,27 @@ def az(*args, output="none"):
 
 
 def settings():
-    values = dotenv_values(".env")
+    values = dotenv_values(ROOT / ".env")
     keys = (
         "DATABASE_URL",
         "CREDENTIAL_KEY",
-        "OPS_ACCESS_TOKEN",
         "POLL_TMS_KEY",
         "GROQ_API_KEY",
         "JOB_SECRET",
+        "ENTRA_TENANT_ID",
+        "ENTRA_CLIENT_ID",
     )
     data = {k: values.get(k) for k in keys}
-    if not all(data.values()) or min(len(data[k]) for k in ("OPS_ACCESS_TOKEN", "JOB_SECRET")) < 32:
-        raise ValueError("Complete the six release secrets in the repository .env.")
+    _SENSITIVE_VALUES.extend(v for v in data.values() if v)
+    if not all(data.values()) or len(data["JOB_SECRET"]) < 32:
+        raise ValueError(
+            "Set the five Azure release secrets and Entra tenant/client IDs in the repository .env."
+        )
+    guid = r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
+    if not re.fullmatch(guid, data["ENTRA_TENANT_ID"]) or not re.fullmatch(
+        guid, data["ENTRA_CLIENT_ID"]
+    ):
+        raise ValueError("Use Entra tenant and application client GUIDs in the root .env.")
     Fernet(data["CREDENTIAL_KEY"])
     db = make_url(data["DATABASE_URL"])
     if (
@@ -73,25 +144,32 @@ def settings():
 
 
 def image_context(destination):
-    # Assemble only the files the Dockerfile consumes, including the current release fixes.
-    root = Path.cwd()
-    files = [
+    root = ROOT
+    files = [Path(p) for p in ("Dockerfile", "alembic.ini", "pyproject.toml")]
+    files.extend([Path(".dockerignore")] if (root / ".dockerignore").is_file() else [])
+    required = files + [
         Path(p)
         for p in (
-            "Dockerfile",
-            ".dockerignore",
-            "alembic.ini",
-            "pyproject.toml",
             "web/index.html",
             "web/package.json",
             "web/package-lock.json",
-            "web/tsconfig.json",
             "migrations/script.py.mako",
         )
     ]
-    for folder, pattern in (("app", "*.py"), ("migrations", "*.py"), ("web/src", "*")):
+    missing = [path.as_posix() for path in required if not (root / path).is_file()]
+    if missing:
+        raise ValueError("Image build is missing required files: " + ", ".join(missing))
+    for folder in ("app", "migrations", "web"):
+        source = root / folder
+        if not source.is_dir():
+            raise ValueError(f"Image build is missing required directory: {folder}")
         files.extend(
-            p for p in Path(folder).rglob(pattern) if p.is_file() and not p.name.startswith(".")
+            path.relative_to(root)
+            for path in source.rglob("*")
+            if path.is_file()
+            and not path.name.startswith(".env")
+            and not set(path.parts) & {".git", "node_modules", "__pycache__", "dist"}
+            and path.suffix != ".pyc"
         )
     digest = hashlib.sha256()
     for path in sorted(files):
@@ -204,6 +282,8 @@ def deploy(location, local_build):
             "--scope",
             acr["id"],
         )
+        print("Waiting 20 seconds for AcrPull role assignment propagation.", flush=True)
+        time.sleep(20)
     with tempfile.TemporaryDirectory() as temp:
         context = Path(temp)
         tag = image_context(context)
@@ -242,6 +322,7 @@ def deploy(location, local_build):
         "accessToken",
         output="tsv",
     ).strip()
+    _SENSITIVE_VALUES.append(token)
     with httpx.Client(headers={"Authorization": "Bearer " + token}, timeout=60) as client:
         url = ARM + resource
         params = {"api-version": VERSION}
@@ -251,30 +332,38 @@ def deploy(location, local_build):
             json=manifest(location, env_id, identity["id"], acr["loginServer"], tag, values),
         )
         if result.is_error:
-            raise RuntimeError(
-                "Azure rejected deployment: "
-                + str(result.status_code)
-                + " "
-                + result.json().get("error", {}).get("code", "")
-            )
+            raise RuntimeError(arm_error(result))
         for _ in range(90):
             res = client.get(url, params=params)
-            if res.status_code == 200:
-                props = res.json()["properties"]
-                if props["provisioningState"] in ("Failed", "Canceled"):
-                    raise RuntimeError("Inspect revision events in Azure Container Apps.")
-                if (
-                    props["provisioningState"] == "Succeeded"
-                    and props.get("latestReadyRevisionName")
-                    and props.get("latestReadyRevisionName") == props.get("latestRevisionName")
-                ):
-                    origin = "https://" + props["configuration"]["ingress"]["fqdn"]
-                    print("Ready revision:", props["latestReadyRevisionName"], origin, flush=True)
-                    from check_release import check_site
-
-                    with httpx.Client(base_url=origin, timeout=120) as site:
-                        check_site(site)
-                    return
+            if res.is_error:
+                raise RuntimeError(arm_error(res))
+            if res.status_code != 200:
+                raise RuntimeError(f"Azure deployment polling returned HTTP {res.status_code}.")
+            props = res.json()["properties"]
+            if props["provisioningState"] in ("Failed", "Canceled"):
+                raise RuntimeError(
+                    "Azure provisioning failed: "
+                    + safe_text(
+                        f"state={props.get('provisioningState')} "
+                        f"revision={props.get('latestRevisionName')}. "
+                        "Inspect revision events in Azure Container Apps."
+                    )
+                )
+            if (
+                props["provisioningState"] == "Succeeded"
+                and props.get("latestReadyRevisionName")
+                and props.get("latestReadyRevisionName") == props.get("latestRevisionName")
+            ):
+                origin = "https://" + props["configuration"]["ingress"]["fqdn"]
+                print("Ready revision:", props["latestReadyRevisionName"], origin, flush=True)
+                try:
+                    verify_release(origin)
+                except Exception as exc:
+                    raise RuntimeError(
+                        "Azure revision is ready, but release verification failed: "
+                        + safe_text(f"{type(exc).__name__}: {exc}")
+                    ) from exc
+                return
             time.sleep(10)
         raise RuntimeError(
             "Azure is still provisioning. Inspect revision events before redeploying."
@@ -287,21 +376,16 @@ if __name__ == "__main__":
     parser.add_argument(
         "--local-build", action="store_true", help="Use Docker Desktop if ACR Tasks are restricted."
     )
+    parser.add_argument(
+        "--debug", action="store_true", help="Print a redacted traceback on failure."
+    )
     args = parser.parse_args()
     try:
         if not re.fullmatch("[a-z0-9]+", args.location):
             raise ValueError("Use the Azure region identifier.")
         deploy(args.location, args.local_build)
-    except (ValueError, RuntimeError) as exc:
-        # Configuration parsing errors can include input. Only show controlled instructions.
-        if type(exc) is RuntimeError or (
-            type(exc) is ValueError
-            and str(exc).startswith(("Complete ", "Use the ", "Install ", "Select "))
-        ):
-            print(str(exc))
-        else:
-            print("Configuration invalid. Check .env privately.")
-        sys.exit(1)
-    except Exception as exc:  # noqa: BLE001 - avoid printing secrets in SDK or CLI exceptions
-        print("Deployment incomplete:", type(exc).__name__)
+    except Exception as exc:  # noqa: BLE001 - report controlled diagnostics for CLI and HTTP failures
+        print(f"Deployment incomplete: {safe_text(f'{type(exc).__name__}: {exc}')}")
+        if args.debug:
+            print(safe_text(traceback.format_exc()))
         sys.exit(1)
