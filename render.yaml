@@ -1,0 +1,36 @@
+services:
+  - type: web
+    name: dellivery-ndr-rescue
+    runtime: docker
+    plan: free
+    region: singapore
+    dockerfilePath: ./Dockerfile
+    healthCheckPath: /health/ready
+    autoDeployTrigger: off
+    envVars:
+      - key: DATABASE_URL
+        sync: false
+      - key: CREDENTIAL_KEY
+        sync: false
+      - key: OPS_ACCESS_TOKEN
+        sync: false
+      - key: POLL_TMS_KEY
+        sync: false
+      - key: GROQ_API_KEY
+        sync: false
+      - key: JOB_SECRET
+        generateValue: true
+      - key: COOKIE_SECURE
+        value: "true"
+      - key: EVAL_ENABLED
+        value: "true"
+      - key: MODEL_ENABLED
+        value: "true"
+      - key: ALLOW_GEMINI_MASKED
+        value: "false"
+      - key: DESK_DEMO
+        value: "true"
+      - key: TIMER_PROFILE
+        value: demo
+      - key: LOCAL_WORKER
+        value: "true"
