@@ -42,6 +42,7 @@ export type Detail = Row & {
 };
 export type Desk = {
   cases: Row[];
+  access: "reader" | "operator" | "admin";
   cohorts: {
     failed: string;
     reason: string;
@@ -123,7 +124,7 @@ export function problem(status: number) {
       {
         400: "Check the information you entered.",
         401: "Sign in to open the desk.",
-        403: "Access denied. Check your desk token.",
+        403: "Access denied. Check your desk credentials or assigned role.",
         404: "Shipment or endpoint unavailable.",
         405: "This action is unavailable.",
         408: "The request timed out. Verify the timeline before retrying.",

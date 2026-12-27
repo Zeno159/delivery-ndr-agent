@@ -1,13 +1,164 @@
+import base64
+import json
+import time
 from uuid import uuid4
 
+import httpx
 import pytest
+from cryptography.fernet import Fernet
+from cryptography.hazmat.primitives import hashes
+from cryptography.hazmat.primitives.asymmetric import padding, rsa
+from fastapi import FastAPI
 from sqlalchemy import select
 
-from app import extract
-from app.db import Shipment, Write
+from app import desk, extract
+from app.db import Shipment, Vault, Write
 
 API = "/api/desk"
 HEAD = {"X-Desk": "1"}
+ENTRA_TENANT = "tenant-id"
+ENTRA_CLIENT = "client-id"
+
+
+def entra_test_identity(private_key, oid, role):
+    def encode(value):
+        return base64.urlsafe_b64encode(value).rstrip(b"=").decode()
+
+    public = private_key.public_key().public_numbers()
+    jwk = {
+        "kid": "test-key",
+        "kty": "RSA",
+        "n": encode(public.n.to_bytes((public.n.bit_length() + 7) // 8, "big")),
+        "e": encode(public.e.to_bytes((public.e.bit_length() + 7) // 8, "big")),
+    }
+    header = {"alg": "RS256", "kid": "test-key"}
+    claims = {
+        "tid": ENTRA_TENANT,
+        "iss": f"https://login.microsoftonline.com/{ENTRA_TENANT}/v2.0",
+        "aud": ENTRA_CLIENT,
+        "exp": int(time.time()) + 300,
+        "nbf": int(time.time()) - 1,
+        "oid": oid,
+        "roles": [role],
+    }
+    content = encode(json.dumps(header).encode()) + "." + encode(json.dumps(claims).encode())
+    signature = private_key.sign(content.encode("ascii"), padding.PKCS1v15(), hashes.SHA256())
+    return content + "." + encode(signature), jwk
+
+
+async def test_entra_identity_verifies_signature_and_extracts_stable_actor(monkeypatch):
+    from starlette.requests import Request
+
+    monkeypatch.setenv("AUTH_MODE", "entra")
+    monkeypatch.setenv("ENTRA_TENANT_ID", ENTRA_TENANT)
+    monkeypatch.setenv("ENTRA_CLIENT_ID", ENTRA_CLIENT)
+    private_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    token, jwk = entra_test_identity(private_key, "user-id", "Desk.Operator")
+
+    async def jwks(_tenant_id, refresh=False):
+        return [jwk]
+
+    monkeypatch.setattr(desk, "entra_jwks", jwks)
+    request = Request(
+        {
+            "type": "http",
+            "headers": [(b"x-ms-token-aad-id-token", token.encode())],
+        }
+    )
+
+    assert await desk.entra_identity(request) == {
+        "actor": "entra:user-id",
+        "roles": {"Desk.Operator"},
+    }
+    head, payload, signature = token.split(".")
+    claims = json.loads(base64.urlsafe_b64decode(payload + "=" * ((-len(payload)) % 4)))
+    claims["roles"] = ["Desk.Admin"]
+    payload = base64.urlsafe_b64encode(json.dumps(claims).encode()).rstrip(b"=").decode()
+    forged = Request(
+        {
+            "type": "http",
+            "headers": [
+                (
+                    b"x-ms-token-aad-id-token",
+                    f"{head}.{payload}.{signature}".encode(),
+                )
+            ],
+        }
+    )
+    assert await desk.entra_identity(forged) is None
+
+
+def test_entra_role_hierarchy():
+    from fastapi import HTTPException
+    from starlette.requests import Request
+
+    request = Request({"type": "http", "headers": []})
+    request.state.entra_identity = {"roles": {"Desk.Reader"}}
+    desk.require_role(request, "reader", "tenant")
+    with pytest.raises(HTTPException) as denied:
+        desk.require_role(request, "operator", "tenant")
+    assert denied.value.status_code == 403
+
+    request.state.entra_identity = {"roles": {"Desk.Operator"}}
+    desk.require_role(request, "operator", "tenant")
+    with pytest.raises(HTTPException) as denied:
+        desk.require_role(request, "admin", "tenant")
+    assert denied.value.status_code == 403
+
+    request.state.entra_identity = {"roles": {"Desk.Admin"}}
+    for required in ("reader", "operator", "admin"):
+        desk.require_role(request, required, "tenant")
+
+
+async def test_entra_routes_reject_wrong_roles_and_changed_identity(monkeypatch):
+    monkeypatch.setenv("AUTH_MODE", "entra")
+    monkeypatch.setenv("ENTRA_TENANT_ID", ENTRA_TENANT)
+    monkeypatch.setenv("ENTRA_CLIENT_ID", ENTRA_CLIENT)
+    private_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    reader_token, jwk = entra_test_identity(private_key, "reader-id", "Desk.Reader")
+    operator_token, _ = entra_test_identity(private_key, "operator-id", "Desk.Operator")
+
+    async def jwks(_tenant_id, refresh=False):
+        return [jwk]
+
+    monkeypatch.setattr(desk, "entra_jwks", jwks)
+    vault = Vault(Fernet.generate_key())
+    app = FastAPI()
+    desk.mount_desk(app, lambda: (None, vault, None))
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as api:
+        api.headers.update(HEAD)
+        api.headers["X-MS-TOKEN-AAD-ID-TOKEN"] = reader_token
+        api.cookies.set(
+            desk.COOKIE,
+            vault.seal(
+                {
+                    "tenant": "sandbox-tenant",
+                    "actor": "entra:reader-id",
+                    "scope": None,
+                    "auth_mode": "entra",
+                }
+            ).decode(),
+        )
+        assert (await api.post(API + "/pause", json={"paused": True})).status_code == 403
+        assert (await api.post(API + "/open", json={"awb": "TEST001"})).status_code == 403
+
+        api.headers["X-MS-TOKEN-AAD-ID-TOKEN"] = operator_token
+        assert (await api.post(API + "/pause", json={"paused": True})).status_code == 401
+        api.cookies.set(
+            desk.COOKIE,
+            vault.seal(
+                {
+                    "tenant": "sandbox-tenant",
+                    "actor": "entra:operator-id",
+                    "scope": None,
+                    "auth_mode": "entra",
+                }
+            ).decode(),
+        )
+        assert (await api.post(API + "/pause", json={"paused": True})).status_code == 403
 
 
 async def open_desk(api, token=None):
@@ -68,6 +219,46 @@ async def test_desk_isolation_and_security(lab):
         await api.post(path + "/control", json={"action": "claim", "version": ""})
     ).status_code == 404
     assert (await api.post(API + "/session", json={"token": "guess"})).status_code == 403
+
+
+async def test_entra_roles_and_session_identity(lab, monkeypatch):
+    monkeypatch.setenv("AUTH_MODE", "entra")
+    monkeypatch.setenv("POLL_TMS_KEY", "synthetic-test-secret")
+    monkeypatch.setenv("ENTRA_TENANT_ID", ENTRA_TENANT)
+    monkeypatch.setenv("ENTRA_CLIENT_ID", ENTRA_CLIENT)
+    api = lab.api
+    api.headers.update(HEAD)
+    private_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    tokens = {
+        role: entra_test_identity(private_key, oid, role)
+        for oid, role in (
+            ("reader-id", "Desk.Reader"),
+            ("operator-id", "Desk.Operator"),
+            ("admin-id", "Desk.Admin"),
+        )
+    }
+
+    async def jwks(_tenant_id, refresh=False):
+        return [tokens["Desk.Reader"][1]]
+
+    monkeypatch.setattr(desk, "entra_jwks", jwks)
+    api.headers["X-MS-TOKEN-AAD-ID-TOKEN"] = tokens["Desk.Reader"][0]
+    assert (await api.get(API + "/auth-mode")).json() == {"mode": "entra"}
+    assert (await api.post(API + "/session", json={})).status_code == 200
+    assert (await api.get(API)).status_code == 200
+    assert (await api.post(API + "/pause", json={"paused": True})).status_code == 403
+    assert (await api.post(API + "/open", json={"awb": "TEST001"})).status_code == 403
+
+    api.headers["X-MS-TOKEN-AAD-ID-TOKEN"] = tokens["Desk.Operator"][0]
+    assert (await api.get(API)).status_code == 401
+    api.cookies.clear()
+    assert (await api.post(API + "/session", json={})).status_code == 200
+    assert (await api.post(API + "/pause", json={"paused": True})).status_code == 403
+
+    api.cookies.clear()
+    api.headers["X-MS-TOKEN-AAD-ID-TOKEN"] = tokens["Desk.Admin"][0]
+    assert (await api.post(API + "/session", json={})).status_code == 200
+    assert (await api.post(API + "/pause", json={"paused": True})).status_code == 200
 
 
 async def test_takeover_release_stop_paused(lab):
