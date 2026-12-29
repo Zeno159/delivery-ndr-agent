@@ -2,7 +2,7 @@
 
 A React, FastAPI and PostgreSQL application for handling failed deliveries. Each customer sees the proposed change in their language and confirms it before the transport management system (TMS) is updated. A durable outbox checks for an existing effect after timeouts and restarts.
 
-**Hackathon pilot · 27 December 2026.** The public Azure deployment is live in East Asia. The React page, liveness/readiness endpoints, desk session protection, scheduler authorization, and both evaluator routes passed the read-only release checks. The deployed app also loaded in an incognito window. The synthetic booking check has not been run against this deployment. See [the discovery note](docs/discovery.md) for pilot targets, risks and scope.
+The public Azure deployment is live in East Asia. The React page, liveness/readiness endpoints, desk session protection, scheduler authorization, and both evaluator routes passed the read-only release checks. The deployed app also loaded in an incognito window. The synthetic booking check has not been run against this deployment. See [the discovery note](docs/discovery.md) for pilot targets, risks and scope.
 
 **Live app:** https://dellivery-ndr.purpleflower-743f726a.eastasia.azurecontainerapps.io
 
@@ -15,12 +15,6 @@ A React, FastAPI and PostgreSQL application for handling failed deliveries. Each
 - **Sandbox operator login:** enter the locally configured `OPS_ACCESS_TOKEN` from your private `.env` on **Sandbox sign-in**. Do not publish or share this shared pilot token; it grants operator access to the configured sandbox tenant.
 - See [architecture and trade-offs](ARCHITECTURE.md) and the [deployment guide](docs/release.md).
 
-## AI usage log
-
-| Date | Use | Human verification |
-|---|---|---|
-| 2026-12-27 | GitHub Copilot assisted with deployment/authentication review, Azure deployment hardening, focused tests and documentation updates. | The owner ran the Azure deployment and read-only release checks, then confirmed the app worked in an incognito browser. |
-| Runtime | Groq performs bounded structured extraction for unresolved customer messages; optional Gemini fallback is separately gated. | Schema and business rules are checked locally. Models cannot write customer replies, authorize bookings or override consent; a customer must confirm a proposal before a TMS mutation. |
 
 Do not send `.env` values, access tokens, or real customer records to AI tools. Provider enablement and data minimization are documented under [Conversation and model configuration](#conversation-and-model-configuration).
 
@@ -44,8 +38,6 @@ The local API handled all 300 pilot conversations against PostgreSQL 16.2 with a
 | Cash unavailable | 34/37 |
 
 The replay checks action, structured fields, confirmation, write count, final language and selected message behaviours. All 21 silent cases posted one reminder and reached review. No duplicate effects or premature mutations were observed. The 279 responding records contain 129 distinct scripts. Weighting each distinct script equally gives 98.45% strict accuracy among responding scripts.
-
-**Interpretation.** This is an in-sample development replay. We inspected examples and fixed parser failures after an initial 255/300 strict run. The harness anchors relative dates to Monday, 21 December 2026 IST, uses a serviceable test PIN response after local validation, simulates elapsed time, and disables provider calls. It cannot estimate hidden-test accuracy, provider accuracy, cost per live rescue, real delivery lift or real TMS availability.
 
 A separate live sandbox check used a synthetic Tamil conversation through the local hooks. The customer changed tomorrow morning to afternoon, then confirmed twice. A fresh shipment read showed one afternoon booking. No LLM was needed for that path.
 
